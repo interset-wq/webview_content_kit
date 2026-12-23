@@ -1,0 +1,14 @@
+# Dart / pub
+.dart_tool/
+.packages
+pubspec.lock
+build/
+
+# Node
+node_modules/
+
+# Tooling
+.idea/
+.vscode/
+*.iml
+coverage/

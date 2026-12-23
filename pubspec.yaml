@@ -1,0 +1,19 @@
+name: webview_content_kit
+description: >-
+  Offline, testable web content runtime for embedded WebViews: a versioned
+  JSON bridge, a loopback content server and a small browser/Node runtime.
+version: 0.1.0
+repository: https://github.com/interset-wq/webview_content_kit
+issue_tracker: https://github.com/interset-wq/webview_content_kit/issues
+topics:
+  - webview
+  - offline
+  - bridge
+  - flutter
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.31.0
