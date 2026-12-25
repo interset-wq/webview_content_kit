@@ -216,9 +216,19 @@ Security defaults:
 - JSON route handlers only return JSON; throw `OfflineHttpException` for a
   controlled plain-text error, anything else becomes `500`.
 
-This server is intended for local offline content, not as a general-purpose
-public web server. Media range requests, conditional GET and streaming bodies
-are future work.
+Static assets also support local media playback and caching:
+
+- `Accept-Ranges: bytes` with single-range `Range: bytes=start-end`,
+  `bytes=start-` and `bytes=-suffix` requests (`206 Partial Content`,
+  `Content-Range`, `416` for unsatisfiable ranges; `HEAD` mirrors headers);
+- `ETag` (explicit `ContentAsset.etag` or a deterministic content tag) and
+  optional `Last-Modified` (`ContentAsset.lastModified`), with
+  `If-None-Match` and `If-Modified-Since` returning `304 Not Modified`;
+- `DirectoryContentSource` derives validators from file size and mtime.
+
+The server still reads an asset into memory before slicing it, so streaming
+large file bodies without loading them whole is future work. It is intended
+for local offline content, not as a general-purpose public web server.
 
 ## Bridge protocol
 
@@ -239,7 +249,7 @@ Near-term ideas, driven by real usage:
   `WebViewController` extension;
 - schema/code generation for shared typed methods between Dart and JS, plus a
   small runtime payload validator;
-- streaming/binary payload support and HTTP range requests for large media;
+- streaming large file bodies without loading the whole asset into memory;
 - browser test harness (headless DOM) for page-side rendering tests;
 - optional request cancellation message and handler abort signal.
 

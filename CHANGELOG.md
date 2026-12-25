@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `OfflineContentServer` asset responses now advertise `Accept-Ranges: bytes`
+  and support single-range `Range` requests (`206 Partial Content`, `416` on
+  unsatisfiable ranges, range-aware `HEAD`).
+- Static assets emit `ETag` (explicit `ContentAsset.etag` or a deterministic
+  content-derived tag) and optional `Last-Modified`, honoring `If-None-Match`
+  and `If-Modified-Since` with `304 Not Modified`.
+- `ContentAsset` accepts optional `etag` and `lastModified`, and
+  `DirectoryContentSource` derives both validators from file metadata.
+
 ## 0.1.0 (2026-12-23)
 
 Initial experimental release.
