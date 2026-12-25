@@ -51,6 +51,23 @@ class OfflineHttpException implements Exception {
   String toString() => 'OfflineHttpException($statusCode): $message';
 }
 
+enum _RangeKind { ignore, unsatisfiable, satisfiable }
+
+class _RangeResult {
+  const _RangeResult._(this.kind, [this.start = 0, this.end = 0]);
+
+  const _RangeResult.ignore() : this._(_RangeKind.ignore);
+
+  const _RangeResult.unsatisfiable() : this._(_RangeKind.unsatisfiable);
+
+  const _RangeResult.satisfiable(int start, int end)
+      : this._(_RangeKind.satisfiable, start, end);
+
+  final _RangeKind kind;
+  final int start;
+  final int end;
+}
+
 /// Token-guarded loopback HTTP server for offline WebView content.
 ///
 /// URL layout under `http://127.0.0.1:<port>/t/<token>/`:
@@ -278,6 +295,9 @@ class OfflineContentServer {
       contentType: contentType,
       isHtml: contentType.toLowerCase().contains('text/html'),
       extraHeaders: asset.headers,
+      etag: asset.etag,
+      lastModified: asset.lastModified,
+      supportsRanges: true,
     );
   }
 
@@ -364,8 +384,16 @@ class OfflineContentServer {
     required bool isHtml,
     Map<String, String> extraHeaders = const {},
     String? cacheControl,
+    String? etag,
+    DateTime? lastModified,
+    bool supportsRanges = false,
   }) async {
     final response = request.response;
+    final total = bytes.length;
+    final effectiveEtag = etag ?? (supportsRanges ? _contentEtag(bytes) : null);
+    final modifiedUtc = lastModified?.toUtc();
+    final lastModifiedHeader =
+        modifiedUtc == null ? null : HttpDate.format(modifiedUtc);
     response.statusCode = HttpStatus.ok;
     for (final entry in extraHeaders.entries) {
       response.headers.set(entry.key, entry.value);
@@ -386,9 +414,157 @@ class OfflineContentServer {
     if (isHtml && csp != null) {
       response.headers.set('Content-Security-Policy', csp.headerValue);
     }
-    response.contentLength = bytes.length;
-    if (method != 'HEAD' && bytes.isNotEmpty) response.add(bytes);
+    if (effectiveEtag != null) response.headers.set('ETag', effectiveEtag);
+    if (lastModifiedHeader != null) {
+      response.headers.set('Last-Modified', lastModifiedHeader);
+    }
+    if (supportsRanges) response.headers.set('Accept-Ranges', 'bytes');
+
+    if (supportsRanges && _isNotModified(request, effectiveEtag, modifiedUtc)) {
+      response.statusCode = HttpStatus.notModified;
+      await response.close();
+      return;
+    }
+
+    var start = 0;
+    var end = total - 1;
+    var partial = false;
+    if (supportsRanges) {
+      final rangeHeader = request.headers.value('range');
+      if (rangeHeader != null) {
+        final parsedRange = _parseRange(rangeHeader, total);
+        switch (parsedRange.kind) {
+          case _RangeKind.ignore:
+            break;
+          case _RangeKind.unsatisfiable:
+            response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+            response.headers.set('Content-Range', 'bytes */$total');
+            response.headers.contentType = ContentType(
+              'text',
+              'plain',
+              charset: 'utf-8',
+            );
+            final message = utf8.encode('Range Not Satisfiable');
+            response.contentLength = message.length;
+            if (method != 'HEAD') response.add(message);
+            await response.close();
+            return;
+          case _RangeKind.satisfiable:
+            start = parsedRange.start;
+            end = parsedRange.end;
+            partial = true;
+            response.statusCode = HttpStatus.partialContent;
+            response.headers.set('Content-Range', 'bytes $start-$end/$total');
+        }
+      }
+    }
+    final length = total == 0 ? 0 : end - start + 1;
+    response.contentLength = length;
+    if (method != 'HEAD' && length > 0) {
+      if (partial) {
+        response.add(bytes.sublist(start, end + 1));
+      } else {
+        response.add(bytes);
+      }
+    }
     await response.close();
+  }
+
+  bool _isNotModified(
+    HttpRequest request,
+    String? etag,
+    DateTime? lastModified,
+  ) {
+    final ifNoneMatch = request.headers.value('if-none-match');
+    if (ifNoneMatch != null) {
+      if (etag == null) return false;
+      return _etagListMatches(ifNoneMatch, etag);
+    }
+    final rawSince = request.headers.value('if-modified-since');
+    if (rawSince == null || lastModified == null) return false;
+    final DateTime since;
+    try {
+      since = HttpDate.parse(rawSince);
+    } on Object {
+      return false;
+    }
+    final modified = DateTime.utc(
+      lastModified.year,
+      lastModified.month,
+      lastModified.day,
+      lastModified.hour,
+      lastModified.minute,
+      lastModified.second,
+    );
+    final sinceUtc = since.toUtc();
+    final sinceSeconds = DateTime.utc(
+      sinceUtc.year,
+      sinceUtc.month,
+      sinceUtc.day,
+      sinceUtc.hour,
+      sinceUtc.minute,
+      sinceUtc.second,
+    );
+    return !modified.isAfter(sinceSeconds);
+  }
+
+  static bool _etagListMatches(String header, String current) {
+    final currentOpaque = _stripWeak(current.trim());
+    if (currentOpaque.isEmpty) return false;
+    for (final candidate in header.split(',')) {
+      final trimmed = candidate.trim();
+      if (trimmed == '*') return true;
+      if (_stripWeak(trimmed) == currentOpaque) return true;
+    }
+    return false;
+  }
+
+  static String _stripWeak(String tag) =>
+      tag.startsWith('W/') || tag.startsWith('w/') ? tag.substring(2) : tag;
+
+  static String _contentEtag(List<int> bytes) {
+    var h1 = 0x811c9dc5;
+    var h2 = 0x01000193;
+    for (final byte in bytes) {
+      h1 = ((h1 ^ byte) * 0x01000193) & 0xffffffff;
+      h2 = ((h2 + byte) * 0x85ebca6b) & 0xffffffff;
+    }
+    String hex(int value) => value.toRadixString(16).padLeft(8, '0');
+    return '"${bytes.length.toRadixString(16)}-${hex(h1)}${hex(h2)}"';
+  }
+
+  static _RangeResult _parseRange(String header, int total) {
+    final trimmed = header.trim();
+    if (trimmed.contains(',')) return const _RangeResult.ignore();
+    if (!trimmed.toLowerCase().startsWith('bytes=')) {
+      return const _RangeResult.ignore();
+    }
+    final spec = trimmed.substring(6).trim();
+    final match = RegExp(r'^(\d*)-(\d*)$').firstMatch(spec);
+    if (match == null) return const _RangeResult.ignore();
+    final startRaw = match.group(1)!;
+    final endRaw = match.group(2)!;
+    if (startRaw.isEmpty && endRaw.isEmpty) {
+      return const _RangeResult.ignore();
+    }
+    if (startRaw.isEmpty) {
+      final suffix = int.tryParse(endRaw);
+      if (suffix == null || suffix <= 0 || total == 0) {
+        return const _RangeResult.unsatisfiable();
+      }
+      final start = suffix >= total ? 0 : total - suffix;
+      return _RangeResult.satisfiable(start, total - 1);
+    }
+    final start = int.tryParse(startRaw);
+    if (start == null || start < 0 || start >= total) {
+      return const _RangeResult.unsatisfiable();
+    }
+    if (endRaw.isEmpty) return _RangeResult.satisfiable(start, total - 1);
+    final end = int.tryParse(endRaw);
+    if (end == null || end < start) {
+      return const _RangeResult.unsatisfiable();
+    }
+    return _RangeResult.satisfiable(start, math.min(end, total - 1));
   }
 
   Future<void> _plain(

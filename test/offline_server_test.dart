@@ -53,6 +53,17 @@ MemoryContentSource _source() => MemoryContentSource({
         [1, 2, 3],
         headers: {'X-Custom': 'yes', 'X-Content-Type-Options': 'sniff'},
       ),
+      'media.bin': ContentAsset(
+        List<int>.generate(10, (i) => i),
+        contentType: 'application/octet-stream',
+      ),
+      'empty.bin':
+          ContentAsset(const [], contentType: 'application/octet-stream'),
+      'cached.txt': ContentAsset.text(
+        'cached body',
+        etag: '"v1"',
+        lastModified: DateTime.utc(2026, 12, 20, 10),
+      ),
       'data.probe': ContentAsset([9]),
     });
 
@@ -207,6 +218,164 @@ void main() {
 
       final nested = await _request(server.apiUri('nested/info'));
       expect(jsonDecode(nested.text), [1, 2, 3]);
+    });
+
+    test('supports single-range requests and advertises range support',
+        () async {
+      final server = await OfflineContentServer.start(source: _source());
+      addTearDown(server.close);
+      final uri = server.assetUri('media.bin');
+
+      final full = await _request(uri);
+      expect(full.status, 200);
+      expect(full.body, List<int>.generate(10, (i) => i));
+      expect(full.header('accept-ranges'), 'bytes');
+      expect(full.header('content-length'), '10');
+      expect(full.header('etag'), isNotNull);
+
+      final range = await _request(uri, headers: {'Range': 'bytes=2-5'});
+      expect(range.status, 206);
+      expect(range.header('content-range'), 'bytes 2-5/10');
+      expect(range.header('content-length'), '4');
+      expect(range.header('accept-ranges'), 'bytes');
+      expect(range.body, [2, 3, 4, 5]);
+
+      final openEnd = await _request(uri, headers: {'Range': 'bytes=7-'});
+      expect(openEnd.status, 206);
+      expect(openEnd.header('content-range'), 'bytes 7-9/10');
+      expect(openEnd.body, [7, 8, 9]);
+
+      final suffix = await _request(uri, headers: {'Range': 'bytes=-3'});
+      expect(suffix.status, 206);
+      expect(suffix.header('content-range'), 'bytes 7-9/10');
+      expect(suffix.body, [7, 8, 9]);
+
+      final clamped = await _request(uri, headers: {'Range': 'bytes=8-100'});
+      expect(clamped.status, 206);
+      expect(clamped.header('content-range'), 'bytes 8-9/10');
+      expect(clamped.body, [8, 9]);
+
+      final head = await _request(
+        uri,
+        method: 'HEAD',
+        headers: {'Range': 'bytes=0-3'},
+      );
+      expect(head.status, 206);
+      expect(head.header('content-range'), 'bytes 0-3/10');
+      expect(head.header('content-length'), '4');
+      expect(head.body, isEmpty);
+
+      for (final invalid in ['bytes=10-', 'bytes=5-2', 'bytes=-0']) {
+        final response = await _request(uri, headers: {'Range': invalid});
+        expect(response.status, 416, reason: invalid);
+        expect(response.header('content-range'), 'bytes */10', reason: invalid);
+        expect(response.text, 'Range Not Satisfiable', reason: invalid);
+      }
+
+      final empty = await _request(
+        server.assetUri('empty.bin'),
+        headers: {'Range': 'bytes=0-'},
+      );
+      expect(empty.status, 416);
+      expect(empty.header('content-range'), 'bytes */0');
+
+      final unknownUnit = await _request(
+        uri,
+        headers: {'Range': 'items=0-1'},
+      );
+      expect(unknownUnit.status, 200);
+      expect(unknownUnit.body, hasLength(10));
+
+      final multiple = await _request(
+        uri,
+        headers: {'Range': 'bytes=0-1,3-4'},
+      );
+      expect(multiple.status, 200);
+      expect(multiple.body, hasLength(10));
+    });
+
+    test('supports ETag and If-Modified-Since conditional requests', () async {
+      final server = await OfflineContentServer.start(source: _source());
+      addTearDown(server.close);
+      final uri = server.assetUri('cached.txt');
+
+      final first = await _request(uri);
+      expect(first.status, 200);
+      expect(first.text, 'cached body');
+      expect(first.header('etag'), '"v1"');
+      expect(
+        first.header('last-modified'),
+        HttpDate.format(DateTime.utc(2026, 12, 20, 10)),
+      );
+
+      final notModified = await _request(
+        uri,
+        headers: {'If-None-Match': '"v1"'},
+      );
+      expect(notModified.status, 304);
+      expect(notModified.body, isEmpty);
+      expect(notModified.header('etag'), '"v1"');
+
+      final weakMatch = await _request(
+        uri,
+        headers: {'If-None-Match': 'W/"v1"'},
+      );
+      expect(weakMatch.status, 304);
+
+      final anyMatch = await _request(
+        uri,
+        headers: {'If-None-Match': '*'},
+      );
+      expect(anyMatch.status, 304);
+
+      final differentTag = await _request(
+        uri,
+        headers: {
+          'If-None-Match': '"other"',
+          'If-Modified-Since': HttpDate.format(
+            DateTime.utc(2026, 12, 21),
+          ),
+        },
+      );
+      expect(differentTag.status, 200);
+      expect(differentTag.text, 'cached body');
+
+      final sameTime = await _request(
+        uri,
+        headers: {
+          'If-Modified-Since': HttpDate.format(
+            DateTime.utc(2026, 12, 20, 10),
+          ),
+        },
+      );
+      expect(sameTime.status, 304);
+
+      final older = await _request(
+        uri,
+        headers: {
+          'If-Modified-Since': HttpDate.format(
+            DateTime.utc(2026, 12, 20, 9, 59, 59),
+          ),
+        },
+      );
+      expect(older.status, 200);
+
+      final malformed = await _request(
+        uri,
+        headers: {'If-Modified-Since': 'not a date'},
+      );
+      expect(malformed.status, 200);
+
+      final derivedUri = server.assetUri('utf8.txt');
+      final derived = await _request(derivedUri);
+      final tag = derived.header('etag');
+      expect(tag, isNotNull);
+      expect(derived.header('last-modified'), isNull);
+      final derived304 = await _request(
+        derivedUri,
+        headers: {'If-None-Match': tag!},
+      );
+      expect(derived304.status, 304);
     });
 
     test('maps handler errors and rejects invalid requests', () async {
@@ -373,6 +542,8 @@ void main() {
       expect(index, isNotNull);
       expect(index!.contentType, startsWith('text/html'));
       expect(utf8.decode(index.bytes), contains('home'));
+      expect(index.etag, isNotNull);
+      expect(index.lastModified, isNotNull);
 
       final markdown = await source.load('notes/note.md');
       expect(markdown!.contentType, 'text/x-markdown');

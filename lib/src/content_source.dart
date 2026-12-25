@@ -6,17 +6,27 @@ import 'path_utils.dart';
 
 /// A response body served by [ContentSource].
 class ContentAsset {
-  const ContentAsset(this.bytes, {this.contentType, this.headers = const {}});
+  const ContentAsset(
+    this.bytes, {
+    this.contentType,
+    this.headers = const {},
+    this.etag,
+    this.lastModified,
+  });
 
   factory ContentAsset.text(
     String text, {
     String? contentType = 'text/plain; charset=utf-8',
     Map<String, String> headers = const {},
+    String? etag,
+    DateTime? lastModified,
   }) =>
       ContentAsset(
         Uint8List.fromList(utf8.encode(text)),
         contentType: contentType,
         headers: headers,
+        etag: etag,
+        lastModified: lastModified,
       );
 
   final List<int> bytes;
@@ -25,9 +35,18 @@ class ContentAsset {
   /// the file extension.
   final String? contentType;
 
-  /// Extra response headers. Security headers emitted by the server win if a
-  /// name collides.
+  /// Extra response headers. Security and range/validator headers emitted by
+  /// the server win if a name collides.
   final Map<String, String> headers;
+
+  /// Optional entity tag for conditional requests (`If-None-Match`). When
+  /// omitted, the server derives a deterministic tag from the bytes.
+  final String? etag;
+
+  /// Optional last modification time for conditional requests
+  /// (`If-Modified-Since`). It is emitted as an HTTP date and truncated to
+  /// whole seconds.
+  final DateTime? lastModified;
 }
 
 /// Default MIME types used when serving offline content.
@@ -162,12 +181,17 @@ class DirectoryContentSource implements ContentSource {
       final prefix = root.endsWith(separator) ? root : '$root$separator';
       if (canonical != root && !canonical.startsWith(prefix)) return null;
       final bytes = await file.readAsBytes();
+      final modified = stat.modified.toUtc();
+      final tag = '"${stat.size.toRadixString(16)}-'
+          '${modified.millisecondsSinceEpoch.toRadixString(16)}"';
       return ContentAsset(
         bytes,
         contentType: lookupMimeType(
           path,
           extraMimeTypes: _extraMimeTypes,
         ),
+        etag: tag,
+        lastModified: modified,
       );
     } on FileSystemException {
       return null;
