@@ -4,52 +4,12 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'config_script.dart';
+import 'content_policy.dart';
 import 'content_source.dart';
 import 'csp.dart';
+import 'offline_response.dart';
+import 'offline_types.dart';
 import 'path_utils.dart';
-
-/// Request context passed to a JSON route handler.
-class OfflineRequest {
-  OfflineRequest({
-    required this.method,
-    required this.uri,
-    required this.headers,
-  });
-
-  /// HTTP method (`GET` or `HEAD`).
-  final String method;
-
-  /// Full loopback request URI.
-  final Uri uri;
-
-  /// Request headers.
-  final HttpHeaders headers;
-
-  Map<String, String> get queryParameters => uri.queryParameters;
-
-  String? query(String name) => uri.queryParameters[name];
-
-  String? header(String name) => headers.value(name);
-}
-
-/// Handler for a JSON route mounted under `/t/<token>/api/`.
-typedef OfflineJsonHandler = FutureOr<Object?> Function(OfflineRequest request);
-
-/// Thrown by a JSON route handler to return a plain-text HTTP error.
-class OfflineHttpException implements Exception {
-  const OfflineHttpException(
-    this.statusCode,
-    this.message, {
-    this.headers = const {},
-  });
-
-  final int statusCode;
-  final String message;
-  final Map<String, String> headers;
-
-  @override
-  String toString() => 'OfflineHttpException($statusCode): $message';
-}
 
 enum _RangeKind { ignore, unsatisfiable, satisfiable }
 
@@ -72,9 +32,11 @@ class _RangeResult {
 ///
 /// URL layout under `http://127.0.0.1:<port>/t/<token>/`:
 ///
-/// - `assets/<path>`: static files from [ContentSource];
+/// - `<mount>/<path>`: static files from a [ContentMount]'s [ContentSource]
+///   (the `source` argument is an implicit mount at `assets`);
 /// - `config/<path>`: same-origin JavaScript files from [ConfigScript];
-/// - `api/<name>`: JSON routes registered in `jsonRoutes`.
+/// - `api/<name>`: JSON routes registered in `jsonRoutes`;
+/// - `routes/<name>`: raw/binary/streaming routes registered in `routes`.
 ///
 /// Every request must carry the random path token. The server only binds the
 /// IPv4 loopback address and only accepts `GET` and `HEAD`.
@@ -82,9 +44,10 @@ class OfflineContentServer {
   OfflineContentServer._(
     this._server,
     this._token,
-    this._source,
     this._configs,
     this._jsonRoutes,
+    this._routes,
+    this._mounts,
     this._contentSecurityPolicy,
     this._cacheControl,
     this._extraMimeTypes,
@@ -92,12 +55,31 @@ class OfflineContentServer {
 
   final HttpServer _server;
   final String _token;
-  final ContentSource? _source;
   final Map<String, ConfigScript> _configs;
   final Map<String, OfflineJsonHandler> _jsonRoutes;
+  final Map<String, OfflineRouteHandler> _routes;
+  final List<ContentMount> _mounts;
   final ContentSecurityPolicy? _contentSecurityPolicy;
   final String _cacheControl;
   final Map<String, String> _extraMimeTypes;
+
+  static const _reservedMountPrefixes = {'config', 'api', 'routes'};
+  static const _reservedResponseHeaders = {
+    'content-type',
+    'content-length',
+    'content-encoding',
+    'content-range',
+    'accept-ranges',
+    'etag',
+    'last-modified',
+    'cache-control',
+    'content-security-policy',
+    'x-content-type-options',
+    'transfer-encoding',
+    'connection',
+  };
+  static final RegExp _headerNamePattern =
+      RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$");
 
   static Future<OfflineContentServer> start({
     ContentSource? source,
@@ -107,6 +89,8 @@ class OfflineContentServer {
     ContentSecurityPolicy? contentSecurityPolicy,
     String cacheControl = 'no-store',
     Map<String, String> extraMimeTypes = const {},
+    Iterable<ContentMount> mounts = const [],
+    Map<String, OfflineRouteHandler> routes = const {},
   }) async {
     final resolvedToken = token ?? _randomToken();
     if (!RegExp(r'^[A-Za-z0-9_-]{8,}$').hasMatch(resolvedToken)) {
@@ -146,6 +130,52 @@ class OfflineContentServer {
       }
       routeMap[name] = entry.value;
     }
+    final rawRouteMap = <String, OfflineRouteHandler>{};
+    for (final entry in routes.entries) {
+      final name = entry.key.replaceAll(RegExp(r'^/+|/+$'), '');
+      if (splitContentPath(name) == null) {
+        throw ArgumentError.value(
+          entry.key,
+          'routes',
+          'Route name must be a non-empty normalized relative path',
+        );
+      }
+      if (rawRouteMap.containsKey(name)) {
+        throw ArgumentError.value(name, 'routes', 'Duplicate raw route');
+      }
+      rawRouteMap[name] = entry.value;
+    }
+    final mountList = <ContentMount>[];
+    final mountPrefixes = <String>{};
+    for (final mount in mounts) {
+      if (_reservedMountPrefixes.contains(mount.segments.first)) {
+        throw ArgumentError.value(
+          mount.prefix,
+          'mounts',
+          'Mount prefix conflicts with a built-in route',
+        );
+      }
+      if (!mountPrefixes.add(mount.prefix)) {
+        throw ArgumentError.value(
+          mount.prefix,
+          'mounts',
+          'Duplicate mount prefix',
+        );
+      }
+      mountList.add(mount);
+    }
+    if (source != null) {
+      if (!mountPrefixes.add('assets')) {
+        throw ArgumentError.value(
+          'assets',
+          'mounts',
+          'Cannot combine source with an explicit "assets" mount',
+        );
+      }
+      mountList.add(ContentMount(prefix: 'assets', source: source));
+    }
+    mountList.sort((a, b) => b.segments.length.compareTo(a.segments.length));
+
     final mimeMap = <String, String>{};
     for (final entry in extraMimeTypes.entries) {
       final extension = entry.key.toLowerCase();
@@ -163,9 +193,10 @@ class OfflineContentServer {
     final instance = OfflineContentServer._(
       server,
       resolvedToken,
-      source,
       Map.unmodifiable(configMap),
       Map.unmodifiable(routeMap),
+      Map.unmodifiable(rawRouteMap),
+      List.unmodifiable(mountList),
       contentSecurityPolicy,
       cacheControl,
       Map.unmodifiable(mimeMap),
@@ -187,7 +218,7 @@ class OfflineContentServer {
   int get port => _server.port;
 
   /// Builds a URI under the token origin. [path] must be relative, such as
-  /// `assets/index.html`, `config/ui.js` or `api/note`.
+  /// `assets/index.html`, `config/ui.js`, `api/note` or `routes/img`.
   Uri uriFor(String path, {Map<String, String>? queryParameters}) {
     final parts = splitContentPath(path);
     if (parts == null) {
@@ -202,6 +233,29 @@ class OfflineContentServer {
     );
   }
 
+  /// Builds a URI for [path] inside a mount prefix.
+  Uri mountUri(
+    String mount,
+    String path, {
+    Map<String, String>? queryParameters,
+  }) {
+    final prefix = normalizeMountPrefix(mount);
+    final parts = splitContentPath(path);
+    if (parts == null) {
+      throw ArgumentError.value(path, 'path', 'Invalid relative path');
+    }
+    return uriFor('$prefix/${parts.join('/')}',
+        queryParameters: queryParameters);
+  }
+
+  /// Base URL for a mount including a trailing slash, suitable for resolving
+  /// relative references or embedding in JSON responses.
+  String mountBaseUrl(String mount) {
+    final prefix = normalizeMountPrefix(mount);
+    final encoded = prefix.split('/').map(Uri.encodeComponent).join('/');
+    return '$origin/$encoded/';
+  }
+
   Uri assetUri(String path, {Map<String, String>? queryParameters}) =>
       uriFor('assets/$path', queryParameters: queryParameters);
 
@@ -211,11 +265,15 @@ class OfflineContentServer {
   Uri apiUri(String name, {Map<String, String>? queryParameters}) =>
       uriFor('api/$name', queryParameters: queryParameters);
 
+  Uri routeUri(String name, {Map<String, String>? queryParameters}) =>
+      uriFor('routes/$name', queryParameters: queryParameters);
+
   Uri documentUri({
+    String mount = 'assets',
     String path = 'index.html',
     Map<String, String>? queryParameters,
   }) =>
-      assetUri(path, queryParameters: queryParameters);
+      mountUri(mount, path, queryParameters: queryParameters);
 
   static String _randomToken() {
     final random = math.Random.secure();
@@ -242,16 +300,17 @@ class OfflineContentServer {
         await _plain(request, 404, 'Not Found');
         return;
       }
+      final area = segments[2];
       final parts = segments.sublist(3);
-      switch (segments[2]) {
-        case 'assets':
-          await _serveAsset(request, method, parts);
+      switch (area) {
         case 'config':
           await _serveConfig(request, method, parts);
         case 'api':
           await _serveApi(request, method, parts);
+        case 'routes':
+          await _serveRawRoute(request, method, parts);
         default:
-          await _plain(request, 404, 'Not Found');
+          await _serveMount(request, method, segments.sublist(2));
       }
     } on Object {
       // Client disconnects while loading images/media are routine.
@@ -266,21 +325,51 @@ class OfflineContentServer {
   bool _validParts(List<String> parts) =>
       parts.isNotEmpty && parts.every(isValidPathSegment);
 
-  Future<void> _serveAsset(
+  ContentMount? _findMount(List<String> pathSegments) {
+    for (final mount in _mounts) {
+      if (pathSegments.length < mount.segments.length) continue;
+      var matches = true;
+      for (var i = 0; i < mount.segments.length; i++) {
+        if (pathSegments[i] != mount.segments[i]) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) return mount;
+    }
+    return null;
+  }
+
+  Future<void> _serveMount(
     HttpRequest request,
     String method,
-    List<String> parts,
+    List<String> pathSegments,
   ) async {
+    final mount = _findMount(pathSegments);
+    if (mount == null) {
+      await _plain(request, 404, 'Not Found');
+      return;
+    }
+    final parts = pathSegments.sublist(mount.segments.length);
     if (!_validParts(parts)) {
       await _plain(request, 404, 'Not Found');
       return;
     }
-    final source = _source;
-    if (source == null) {
-      await _plain(request, 404, 'Not Found');
+    final policy = mount.policy;
+    if (policy.rejectHiddenPaths &&
+        parts.any((segment) => segment.startsWith('.'))) {
+      await _plain(request, 403, 'Forbidden');
       return;
     }
     final path = parts.join('/');
+    final extension = _extensionOf(path);
+    final allowedExtensions = policy.allowedExtensions;
+    if (allowedExtensions != null &&
+        (extension == null || !allowedExtensions.contains(extension))) {
+      await _plain(request, 403, 'Forbidden');
+      return;
+    }
+    final source = mount.source;
     if (source is StreamingContentSource) {
       final info = await source.stat(path);
       if (info == null) {
@@ -289,16 +378,22 @@ class OfflineContentServer {
       }
       final contentType = info.contentType ??
           lookupMimeType(path, extraMimeTypes: _extraMimeTypes);
+      if (!_mimeAllowed(policy, contentType)) {
+        await _plain(request, 403, 'Forbidden');
+        return;
+      }
       await _respondAsset(
         request,
         method,
         total: info.length,
         contentType: contentType,
-        isHtml: contentType.toLowerCase().contains('text/html'),
-        extraHeaders: info.headers,
+        extraHeaders: _mergeHeaders(info.headers, policy.headers),
+        cacheControl: policy.cacheControl,
         etag: info.etag,
         lastModified: info.lastModified,
         supportsRanges: true,
+        contentSecurityPolicy:
+            _resolveMountCsp(request, path, contentType, policy),
         writeBody: (response, start, length) async {
           final stream = await source.openRead(
             path,
@@ -317,16 +412,22 @@ class OfflineContentServer {
     }
     final contentType = asset.contentType ??
         lookupMimeType(path, extraMimeTypes: _extraMimeTypes);
+    if (!_mimeAllowed(policy, contentType)) {
+      await _plain(request, 403, 'Forbidden');
+      return;
+    }
     await _respondAsset(
       request,
       method,
       total: asset.bytes.length,
       contentType: contentType,
-      isHtml: contentType.toLowerCase().contains('text/html'),
-      extraHeaders: asset.headers,
+      extraHeaders: _mergeHeaders(asset.headers, policy.headers),
+      cacheControl: policy.cacheControl,
       etag: asset.etag ?? _contentEtag(asset.bytes),
       lastModified: asset.lastModified,
       supportsRanges: true,
+      contentSecurityPolicy:
+          _resolveMountCsp(request, path, contentType, policy),
       writeBody: (response, start, length) async {
         if (start == 0 && length == asset.bytes.length) {
           response.add(asset.bytes);
@@ -335,6 +436,53 @@ class OfflineContentServer {
         }
       },
     );
+  }
+
+  String? _extensionOf(String path) {
+    final slash = path.lastIndexOf('/');
+    final dot = path.lastIndexOf('.');
+    if (dot <= slash + 1 || dot == path.length - 1) return null;
+    return path.substring(dot).toLowerCase();
+  }
+
+  String _baseMimeType(String contentType) =>
+      contentType.split(';').first.trim().toLowerCase();
+
+  bool _mimeAllowed(ContentPolicy policy, String contentType) {
+    final allowed = policy.allowedMimeTypes;
+    if (allowed == null) return true;
+    return allowed.contains(_baseMimeType(contentType));
+  }
+
+  Map<String, String> _mergeHeaders(
+    Map<String, String> sourceHeaders,
+    Map<String, String> mountHeaders,
+  ) {
+    if (mountHeaders.isEmpty) return sourceHeaders;
+    return {...sourceHeaders, ...mountHeaders};
+  }
+
+  ContentSecurityPolicy? _resolveMountCsp(
+    HttpRequest request,
+    String path,
+    String contentType,
+    ContentPolicy policy,
+  ) {
+    final baseMime = _baseMimeType(contentType);
+    final isHtml = baseMime == 'text/html';
+    final isSvg = baseMime == 'image/svg+xml';
+    if (!isHtml && !(policy.applyCspToSvg && isSvg)) return null;
+    return policy.resolveContentSecurityPolicy?.call(
+          OfflineRequest(
+            method: request.method.toUpperCase(),
+            uri: request.uri,
+            headers: request.headers,
+          ),
+          path,
+          contentType,
+        ) ??
+        policy.contentSecurityPolicy ??
+        _contentSecurityPolicy;
   }
 
   Future<void> _serveConfig(
@@ -356,7 +504,6 @@ class OfflineContentServer {
       method,
       utf8.encode(script.render()),
       contentType: 'text/javascript; charset=utf-8',
-      isHtml: false,
       cacheControl: 'no-store',
     );
   }
@@ -407,8 +554,79 @@ class OfflineContentServer {
       method,
       bytes,
       contentType: 'application/json; charset=utf-8',
-      isHtml: false,
       cacheControl: 'no-store',
+    );
+  }
+
+  Future<void> _serveRawRoute(
+    HttpRequest request,
+    String method,
+    List<String> parts,
+  ) async {
+    if (!_validParts(parts)) {
+      await _plain(request, 404, 'Not Found');
+      return;
+    }
+    final handler = _routes[parts.join('/')];
+    if (handler == null) {
+      await _plain(request, 404, 'Not Found');
+      return;
+    }
+    final context = OfflineRequest(
+      method: method,
+      uri: request.uri,
+      headers: request.headers,
+    );
+    final OfflineResponse response;
+    try {
+      response = await handler(context);
+    } on OfflineHttpException catch (error) {
+      await _plain(
+        request,
+        error.statusCode,
+        error.message,
+        headers: error.headers,
+      );
+      return;
+    } on Object {
+      await _plain(request, 500, 'Internal Server Error');
+      return;
+    }
+    final contentType = response.contentType ??
+        lookupMimeType(request.uri.path, extraMimeTypes: _extraMimeTypes);
+    final baseMime = _baseMimeType(contentType);
+    final csp = response.contentSecurityPolicy ??
+        (baseMime == 'text/html' ? _contentSecurityPolicy : null);
+    final isSuccess = response.statusCode == 200;
+    final supportsRanges = response.supportsRanges && isSuccess;
+    final bodyBytes = response.bodyBytes;
+    final etag = response.etag ??
+        (supportsRanges && bodyBytes != null ? _contentEtag(bodyBytes) : null);
+    await _respondAsset(
+      request,
+      method,
+      statusCode: response.statusCode,
+      total: response.contentLength,
+      contentType: contentType,
+      extraHeaders: response.headers,
+      cacheControl: response.cacheControl,
+      contentSecurityPolicy: csp,
+      etag: etag,
+      lastModified: response.lastModified,
+      supportsRanges: supportsRanges,
+      writeBody: (httpResponse, start, length) async {
+        if (response.isStreaming) {
+          final stream = await response.streamFactory!(start, length);
+          await httpResponse.addStream(stream);
+        } else {
+          final bytes = bodyBytes!;
+          if (start == 0 && length == bytes.length) {
+            httpResponse.add(bytes);
+          } else {
+            httpResponse.add(bytes.sublist(start, start + length));
+          }
+        }
+      },
     );
   }
 
@@ -417,7 +635,6 @@ class OfflineContentServer {
     String method,
     List<int> bytes, {
     required String contentType,
-    required bool isHtml,
     Map<String, String> extraHeaders = const {},
     String? cacheControl,
     String? etag,
@@ -429,7 +646,6 @@ class OfflineContentServer {
       method,
       total: bytes.length,
       contentType: contentType,
-      isHtml: isHtml,
       extraHeaders: extraHeaders,
       cacheControl: cacheControl,
       etag: etag ?? (supportsRanges ? _contentEtag(bytes) : null),
@@ -450,23 +666,22 @@ class OfflineContentServer {
     String method, {
     required int total,
     required String contentType,
-    required bool isHtml,
     required Map<String, String> extraHeaders,
     required String? etag,
     required DateTime? lastModified,
     required bool supportsRanges,
     required Future<void> Function(HttpResponse response, int start, int length)
         writeBody,
+    int statusCode = 200,
+    ContentSecurityPolicy? contentSecurityPolicy,
     String? cacheControl,
   }) async {
     final response = request.response;
     final modifiedUtc = lastModified?.toUtc();
     final lastModifiedHeader =
         modifiedUtc == null ? null : HttpDate.format(modifiedUtc);
-    response.statusCode = HttpStatus.ok;
-    for (final entry in extraHeaders.entries) {
-      response.headers.set(entry.key, entry.value);
-    }
+    response.statusCode = statusCode;
+    _applySafeHeaders(response.headers, extraHeaders);
     ContentType parsed;
     try {
       parsed = ContentType.parse(contentType);
@@ -479,17 +694,20 @@ class OfflineContentServer {
       HttpHeaders.cacheControlHeader,
       cacheControl ?? _cacheControl,
     );
-    final csp = _contentSecurityPolicy;
-    if (isHtml && csp != null) {
-      response.headers.set('Content-Security-Policy', csp.headerValue);
+    if (contentSecurityPolicy != null) {
+      response.headers.set(
+        'Content-Security-Policy',
+        contentSecurityPolicy.headerValue,
+      );
     }
     if (etag != null) response.headers.set('ETag', etag);
     if (lastModifiedHeader != null) {
       response.headers.set('Last-Modified', lastModifiedHeader);
     }
-    if (supportsRanges) response.headers.set('Accept-Ranges', 'bytes');
+    final rangesActive = supportsRanges && statusCode == 200;
+    if (rangesActive) response.headers.set('Accept-Ranges', 'bytes');
 
-    if (supportsRanges && _isNotModified(request, etag, modifiedUtc)) {
+    if (statusCode == 200 && _isNotModified(request, etag, modifiedUtc)) {
       response.statusCode = HttpStatus.notModified;
       await response.close();
       return;
@@ -497,7 +715,7 @@ class OfflineContentServer {
 
     var start = 0;
     var end = total - 1;
-    if (supportsRanges) {
+    if (rangesActive) {
       final rangeHeader = request.headers.value('range');
       if (rangeHeader != null) {
         final parsedRange = _parseRange(rangeHeader, total);
@@ -531,6 +749,24 @@ class OfflineContentServer {
       await writeBody(response, start, length);
     }
     await response.close();
+  }
+
+  void _applySafeHeaders(
+    HttpHeaders target,
+    Map<String, String> headers,
+  ) {
+    for (final entry in headers.entries) {
+      final name = entry.key;
+      final value = entry.value;
+      if (!_headerNamePattern.hasMatch(name)) continue;
+      if (_reservedResponseHeaders.contains(name.toLowerCase())) continue;
+      if (value.contains('\r') ||
+          value.contains('\n') ||
+          value.contains('\x00')) {
+        continue;
+      }
+      target.set(name, value);
+    }
   }
 
   bool _isNotModified(
@@ -639,9 +875,7 @@ class OfflineContentServer {
     final bytes = utf8.encode(message);
     final response = request.response;
     response.statusCode = status;
-    for (final entry in headers.entries) {
-      response.headers.set(entry.key, entry.value);
-    }
+    _applySafeHeaders(response.headers, headers);
     response.headers.contentType = ContentType(
       'text',
       'plain',

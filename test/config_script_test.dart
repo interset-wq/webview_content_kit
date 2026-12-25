@@ -80,7 +80,7 @@ void main() {
       final csp = ContentSecurityPolicy.offlineDefault();
       final header = csp.headerValue;
       expect(header, startsWith("default-src 'self'; script-src 'self';"));
-      expect(header, contains('frame-src none'));
+      expect(header, contains("frame-src 'none'"));
       expect(header, contains("media-src 'self' http: https:"));
       expect(
         ContentSecurityPolicy.offlineDefault(
