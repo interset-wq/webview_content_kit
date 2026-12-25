@@ -2,19 +2,20 @@
 
 Offline, testable web content runtime for embedded WebViews.
 
-It packages three pieces that mobile apps using local WebView content usually
+It packages the pieces mobile apps using local WebView content usually
 reimplement by hand:
 
 1. **A versioned JSON bridge** between the Dart host and the bundled JavaScript
    runtime, with request/response calls, timeouts, events, capability
    negotiation and structured errors.
-2. **A token-guarded loopback content server** that serves offline assets,
-   same-origin config scripts and JSON endpoints without `file://` hacks.
+2. **A token-guarded loopback content server** that serves mounted offline
+   bundles, same-origin config scripts, JSON endpoints and raw/binary/streaming
+   routes without `file://` hacks.
 3. **A dependency-free browser/Node runtime** (`runtime/webview-content-kit.js`)
    that implements the same protocol, works under a strict CSP and can be
    tested in Node without a device or WebView.
 
-> Status: **0.1.0 experimental**. The API was shaped by real needs from the
+> Status: **0.2.0 experimental**. The API was shaped by real needs from the
 > PullRead app and will evolve before 1.0. The protocol version is negotiated
 > independently so incompatible changes can be rolled out safely.
 
@@ -27,6 +28,7 @@ server. Over time that grows into:
 - fragile JSON parsing on both sides and no timeout/cancellation story;
 - startup config injected as inline scripts, which fights strict CSP;
 - local file access and path traversal bugs;
+- ad-hoc mount routing, MIME allowlists and CSP rules mixed into app code;
 - host/frontend behavior that cannot be exercised in CI because no WebView is
   running.
 
@@ -52,9 +54,10 @@ server. Over time that grows into:
             ▼                                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ OfflineContentServer                                                             │
-│  /t/<token>/assets/<path>  static assets from ContentSource                      │
-│  /t/<token>/config/<path>  same-origin JS from ConfigScript (CSP-friendly)       │
-│  /t/<token>/api/<name>     JSON route handlers                                   │
+│  /t/<token>/<mount>/<path>   mounted ContentSource + per-mount ContentPolicy      │
+│  /t/<token>/config/<path>    same-origin JS from ConfigScript (CSP-friendly)      │
+│  /t/<token>/api/<name>       JSON route handlers                                  │
+│  /t/<token>/routes/<name>    raw/binary/streaming OfflineResponse handlers        │
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -67,7 +70,7 @@ dependencies:
   webview_content_kit:
     git:
       url: https://github.com/interset-wq/webview_content_kit.git
-      ref: main
+      ref: v0.2.0
 ```
 
 Copy `runtime/webview-content-kit.js` into your app's bundled WebView assets
@@ -80,6 +83,7 @@ package that bundles the asset automatically is on the roadmap.
 import 'package:webview_content_kit/webview_content_kit.dart';
 
 final server = await OfflineContentServer.start(
+  // Equivalent to an explicit ContentMount(prefix: 'assets', source: ...).
   source: DirectoryContentSource('/path/to/site'),
   configs: [
     ConfigScript(
@@ -116,7 +120,73 @@ serves config as a same-origin script:
 <script src="app.js"></script>
 ```
 
-### 2. Connect the bridge
+### 2. Add mounts and raw routes
+
+```dart
+late final OfflineContentServer server;
+server = await OfflineContentServer.start(
+  contentSecurityPolicy: ContentSecurityPolicy.offlineDefault(),
+  configs: [
+    ConfigScript(path: 'ui.js', globals: {'LANG': 'en'}),
+  ],
+  mounts: [
+    ContentMount(
+      prefix: 'repo',
+      source: DirectoryContentSource(repoRoot),
+      policy: const ContentPolicy(
+        allowedExtensions: {'.png', '.jpg', '.mp4', '.mp3'},
+        rejectHiddenPaths: true,
+        headers: {'X-Content-Kind': 'repo'},
+      ),
+    ),
+    ContentMount(
+      prefix: 'preview',
+      source: DirectoryContentSource(previewRoot),
+      policy: ContentPolicy(
+        allowedExtensions: {'.html', '.svg', '.css', '.js', '.png'},
+        rejectHiddenPaths: true,
+        applyCspToSvg: true,
+        resolveContentSecurityPolicy: (request, path, contentType) =>
+            ContentSecurityPolicy.standalonePreview(
+          allowScripts: request.query('scripts') == '1',
+        ),
+      ),
+    ),
+  ],
+  jsonRoutes: {
+    'note': (request) => {
+      'markdown': '# Hello',
+      'noteBaseUrl': '${server.mountBaseUrl('repo')}docs/',
+    },
+  },
+  routes: {
+    'img': (request) async {
+      final url = request.query('url') ?? '';
+      final bytes = await fetchRemoteImage(url);
+      if (bytes == null) {
+        throw const OfflineHttpException(502, 'Image Unavailable');
+      }
+      return OfflineResponse.bytes(
+        bytes,
+        contentType: 'image/png',
+        cacheControl: 'no-store',
+      );
+    },
+  },
+);
+
+final document = server.documentUri(
+  mount: 'preview',
+  path: 'index.html',
+  queryParameters: {'scripts': '0'},
+);
+final imageProxy = server.routeUri(
+  'img',
+  queryParameters: {'url': 'https://example.com/a.png'},
+);
+```
+
+### 3. Connect the bridge
 
 Host side (for example with Flutter's `webview_flutter`):
 
@@ -176,7 +246,7 @@ If you use another WebView plugin, implement `BridgeTransport` with your
 `evaluateJavascript` function and forward channel messages to
 `bridge.handleMessage`.
 
-### 3. Test without a WebView
+### 4. Test without a WebView
 
 ```bash
 dart pub get
@@ -188,7 +258,9 @@ node --test runtime/test/*.test.mjs
 `test/bridge_js_interop_test.dart` spawns Node and runs the JS runtime against
 `BridgeEndpoint` over the real JSON protocol: handshake, requests in both
 directions, structured errors, events, timeout/late-response handling and
-malformed input.
+malformed input. `test/reader_integration_test.dart` exercises a reader-like
+server with mounted assets/media/preview/notebook stores, JSON routes and an
+image-proxy raw route.
 
 ## Offline server details
 
@@ -196,11 +268,82 @@ URLs are relative to `origin = http://127.0.0.1:<port>/t/<token>`:
 
 | URL | Purpose |
 | --- | --- |
-| `/t/<token>/assets/<path>` | Static content from `ContentSource` (`MemoryContentSource`, `DirectoryContentSource` or your own) |
+| `/t/<token>/<mount>/<path>` | Files from a `ContentMount` (arbitrary prefix, matched by longest prefix) |
+| `/t/<token>/assets/<path>` | Implicit mount for the backwards-compatible `source:` argument |
 | `/t/<token>/config/<path>` | JavaScript file assigning `ConfigScript.globals` to `window[...]` |
 | `/t/<token>/api/<name>` | JSON route handler registered in `jsonRoutes` |
+| `/t/<token>/routes/<name>` | Raw/binary/streaming route handler registered in `routes` |
 
-Security defaults:
+### Mounts and policies
+
+A `ContentMount` maps a normalized prefix such as `reader`, `repo`,
+`repo/docs`, `preview` or `ipynb` to any `ContentSource`. Prefixes are matched
+by whole path segments and the longest matching prefix wins, so `repo/docs`
+takes precedence over `repo`. Reserved prefixes (`config`, `api`, `routes`),
+duplicate prefixes and combining `source:` with an explicit `assets` mount
+throw `ArgumentError` at startup. Requests with no matching mount return `404`.
+
+`ContentPolicy` is applied per mount:
+
+- `allowedExtensions`: case-insensitive extension allowlist (with or without
+  the leading dot); extensionless or non-matching paths return `403`.
+- `allowedMimeTypes`: MIME allowlist compared without parameters, e.g.
+  `image/png`; non-matching response types return `403`.
+- `rejectHiddenPaths`: rejects any segment starting with `.` with `403`.
+- `headers`: merged with headers from `ContentAsset` / `ContentFileInfo`
+  (mount headers win on merge); server-owned headers always win on write.
+- `cacheControl`: overrides the server `Cache-Control` for this mount.
+- `contentSecurityPolicy` / `resolveContentSecurityPolicy`: per-mount HTML CSP
+  (and SVG when `applyCspToSvg: true`). A resolver allows dynamic policy such
+  as `ContentSecurityPolicy.standalonePreview(allowScripts: request.query('scripts') == '1')`.
+  Returning `null` falls back to the mount policy and then the server policy; a
+  mount cannot disable CSP configured at the server level.
+
+`DirectoryContentSource` resolves symlinks and rejects files outside its root,
+so a mounted repository cannot escape through a symlink. Request paths are
+validated after percent-decoding and reject `.`, `..`, encoded slashes and
+backslashes.
+
+### Raw and streaming routes
+
+`routes` registers exact (nested names allowed) handlers under `/routes/`.
+A handler receives `OfflineRequest` and returns an `OfflineResponse`:
+
+- `OfflineResponse.bytes(...)`, `.text(...)`, `.json(...)`: in-memory responses
+  with optional status, content type, `cacheControl`, `etag`, `lastModified`,
+  `supportsRanges` (default `true`) and explicit `contentSecurityPolicy`.
+- `OfflineResponse.stream(contentLength: ..., open: (start, length) => ...)`:
+  lazy response whose opener is called only when a body is written. `HEAD`,
+  `304 Not Modified` and `416 Range Not Satisfiable` responses never call it.
+  Set `supportsRanges: true` to receive only the requested slice; otherwise the
+  full body is opened as `(0, contentLength)`.
+
+Bytes and streams support `ETag` / `Last-Modified` validators and
+`If-None-Match` / `If-Modified-Since` conditional requests. Range requests
+apply to `200` responses (`206 Partial Content`, `Content-Range`, `416` for
+unsatisfiable ranges, range-aware `HEAD`); other statuses are passed through
+unchanged.
+
+Handlers can throw `OfflineHttpException(status, message, headers: ...)` for a
+controlled plain-text error. Any other exception becomes `500 Internal Server
+Error` without leaking details. Header names and values are validated and
+control characters are dropped; server-owned headers (`Content-Type`,
+`Content-Length`, `Content-Encoding`, `Content-Range`, `Accept-Ranges`, `ETag`, `Last-Modified`,
+`Cache-Control`, `Content-Security-Policy`, `X-Content-Type-Options`,
+`Transfer-Encoding`, `Connection`) can never be overridden by source, mount,
+response or exception headers.
+
+### URL helpers
+
+- `server.uriFor('repo/docs/a.png', queryParameters: ...)`: token-scoped URI.
+- `server.mountUri('repo', 'docs/a.png', queryParameters: ...)`: URI inside a
+  mount with path validation.
+- `server.mountBaseUrl('repo')`: `http://127.0.0.1:<port>/t/<token>/repo/` for
+  resolving relative references or returning base URLs in API payloads.
+- `server.documentUri(mount: 'reader', path: 'index.html', queryParameters: ...)`
+  and `assetUri`, `configUri`, `apiUri`, `routeUri`.
+
+### Security defaults
 
 - random 24-byte URL token; comparison is constant-time;
 - IPv4 loopback bind only; no CORS headers;
@@ -208,32 +351,110 @@ Security defaults:
 - path segments are validated after percent-decoding (`.`, `..`, slash,
   backslash and NUL are rejected);
 - `DirectoryContentSource` resolves symlinks and rejects files outside its
-  root;
+  root; per-mount hidden-path rejection is available;
 - `X-Content-Type-Options: nosniff` and `Cache-Control` are set by the server
-  (asset-provided headers cannot override them);
-- HTML assets receive the configured `ContentSecurityPolicy` header (default
-  policy is available via `ContentSecurityPolicy.offlineDefault()`);
-- JSON route handlers only return JSON; throw `OfflineHttpException` for a
-  controlled plain-text error, anything else becomes `500`.
-
-Static assets also support local media playback and caching:
-
-- `Accept-Ranges: bytes` with single-range `Range: bytes=start-end`,
-  `bytes=start-` and `bytes=-suffix` requests (`206 Partial Content`,
-  `Content-Range`, `416` for unsatisfiable ranges; `HEAD` mirrors headers);
-- `ETag` (explicit `ContentAsset.etag` or a deterministic content tag) and
-  optional `Last-Modified` (`ContentAsset.lastModified`), with
-  `If-None-Match` and `If-Modified-Since` returning `304 Not Modified`;
-- `DirectoryContentSource` derives validators from file size and mtime.
-
-For large media/PDF files, implement `StreamingContentSource` (or use
-`DirectoryContentSource`, which already does): the server reads metadata via
-`stat()` and opens only the requested byte range with `openRead()`. `HEAD` and
-`304` responses never open the file body, and range responses stream just that
-slice. In-memory sources can keep using `ContentSource.load()`.
+  and cannot be overridden;
+- HTML assets receive the configured `ContentSecurityPolicy` header; mounts can
+  tighten or resolve CSP per request, but cannot remove a configured policy;
+- JSON route handlers only return JSON; raw route handlers return
+  `OfflineResponse`, throw `OfflineHttpException` for controlled errors, and
+  anything unexpected becomes `500`;
+- static assets also support `Accept-Ranges: bytes`, single-range `Range`
+  requests, `ETag`/`Last-Modified` validators and `If-None-Match` /
+  `If-Modified-Since` (`304 Not Modified`); `DirectoryContentSource`
+  implements `StreamingContentSource` so large media is streamed lazily and
+  validators come from file metadata.
 
 The server is intended for local offline content, not as a general-purpose
 public web server.
+
+## Migrating a reader-like app (PullRead pattern)
+
+PullRead's app-specific `LocalReaderServer` is a useful reference consumer.
+The kit now owns the generic HTTP mechanics, while the app keeps its domain
+logic (front matter, notebooks, book sites, search). The concrete route
+mapping is:
+
+| PullRead need | Current `/t/<token>/...` area | Kit 0.2.0 mapping |
+| --- | --- | --- |
+| Bundled offline reader frontend | `/reader/*` | `ContentMount(prefix: 'reader', source: rootBundleSource)` |
+| Repository media with extension allowlist and symlink protection | `/repo/*` | `ContentMount(prefix: 'repo', source: DirectoryContentSource(repoRoot), policy: ContentPolicy(allowedExtensions: mediaExtensions, rejectHiddenPaths: true))` |
+| Standalone HTML/SVG preview with script toggle | `/preview/*` | `ContentMount(prefix: 'preview', ... policy: ContentPolicy(allowedExtensions: previewExtensions, rejectHiddenPaths: true, applyCspToSvg: true, resolveContentSecurityPolicy: (request, path, contentType) => ContentSecurityPolicy.standalonePreview(allowScripts: request.query('scripts') == '1')))` |
+| Notebook image side store | `/ipynb/*` | `ContentMount(prefix: 'ipynb', source: notebookSideStoreSource, policy: ContentPolicy(allowedExtensions: {'.png', '.jpg', '.gif', '.svg'}, applyCspToSvg: true, ...))` or a raw route if dynamic lookup is needed |
+| Localized UI script | `/reader/ui.js` | `ConfigScript(path: 'ui.js', globals: ...)` at `/config/ui.js` (frontend uses that URL) |
+| Note/site/page/search JSON | `/api/note`, `/api/site`, `/api/page`, `/api/search` | existing `jsonRoutes` (app keeps parsing/search logic) |
+| Remote image proxy with offline cache | `/img?url=...` | raw route `routes: {'img': handler}` -> `/routes/img?url=...` |
+
+A thin adapter can now build the server like this:
+
+```dart
+final server = await OfflineContentServer.start(
+  contentSecurityPolicy: ContentSecurityPolicy.offlineDefault(),
+  configs: [
+    ConfigScript(path: 'ui.js', globals: {'LANG': lang, 'UI': ui}),
+  ],
+  mounts: [
+    ContentMount(prefix: 'reader', source: rootBundleSource),
+    ContentMount(
+      prefix: 'repo',
+      source: DirectoryContentSource(repoRoot),
+      policy: const ContentPolicy(
+        allowedExtensions: mediaExtensions,
+        rejectHiddenPaths: true,
+      ),
+    ),
+    ContentMount(
+      prefix: 'preview',
+      source: DirectoryContentSource(repoRoot),
+      policy: ContentPolicy(
+        allowedExtensions: previewExtensions,
+        rejectHiddenPaths: true,
+        applyCspToSvg: true,
+        resolveContentSecurityPolicy: (request, path, contentType) =>
+            ContentSecurityPolicy.standalonePreview(
+          allowScripts: request.query('scripts') == '1',
+        ),
+      ),
+    ),
+    ContentMount(prefix: 'ipynb', source: notebookSideStoreSource),
+  ],
+  jsonRoutes: {
+    'note': (request) => /* app-specific document lookup */,
+    'site': (request) => /* app-specific book metadata */,
+    'page': (request) => /* app-specific chapter lookup */,
+    'search': (request) => /* app-specific full-text search */,
+  },
+  routes: {
+    'img': (request) async {
+      final bytes = await fetchRemoteImageBytes(
+        request.query('url') ?? '',
+        force: request.query('refresh') == '1',
+      );
+      if (bytes == null) {
+        throw const OfflineHttpException(502, 'Image Unavailable');
+      }
+      return OfflineResponse.bytes(
+        bytes,
+        contentType: sniffImageContentType(bytes),
+        cacheControl: 'no-store',
+      );
+    },
+  },
+);
+```
+
+With this mapping PullRead can delete its own routing switch, asset/repo/
+preview serving methods, symlink boundary check, range parser, plain/JSON
+response helpers and header/CSP plumbing. Its `LocalReaderServer` can shrink to
+a small domain adapter that owns: rootBundle `ContentSource`, notebook side
+store, front-matter/notebook conversion, book site/search handlers, and URL
+construction (`server.documentUri(mount: 'reader', ...)`,
+`server.mountBaseUrl('repo')`, `server.routeUri('img', ...)`).
+
+Known limits before migration: raw routes are exact named routes (no wildcard
+patterns; use a `ContentSource` mount for tree-shaped dynamic data), and
+Flutter `rootBundle` access still needs a small app-side `ContentSource`
+wrapper because the Dart package stays Flutter-free.
 
 ## Bridge protocol
 
@@ -255,7 +476,8 @@ Near-term ideas, driven by real usage:
 - schema/code generation for shared typed methods between Dart and JS, plus a
   small runtime payload validator;
 - browser test harness (headless DOM) for page-side rendering tests;
-- optional request cancellation message and handler abort signal.
+- optional request cancellation message and handler abort signal;
+- optional wildcard/prefix raw route handlers if app adapters need them.
 
 ## License
 

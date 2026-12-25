@@ -1,21 +1,49 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-25)
 
 ### Added
 
-- `OfflineContentServer` asset responses now advertise `Accept-Ranges: bytes`
-  and support single-range `Range` requests (`206 Partial Content`, `416` on
-  unsatisfiable ranges, range-aware `HEAD`).
-- Static assets emit `ETag` (explicit `ContentAsset.etag` or a deterministic
-  content-derived tag) and optional `Last-Modified`, honoring `If-None-Match`
-  and `If-Modified-Since` with `304 Not Modified`.
-- `ContentAsset` accepts optional `etag` and `lastModified`, and
-  `DirectoryContentSource` derives both validators from file metadata.
-- Added the optional `StreamingContentSource` interface with `stat()` and
-  range-aware `openRead()` (`ContentFileInfo`), and made
-  `DirectoryContentSource` implement it so large media is streamed lazily
-  instead of loaded whole into memory. `HEAD` and `304` never open the body.
+- `ContentMount` for mapping arbitrary normalized URL prefixes (for example
+  `reader`, `repo`, `repo/docs`, `preview`, `ipynb`) to a `ContentSource`.
+  Mounts use longest-prefix matching, reject reserved/duplicate prefixes at
+  startup, and keep traversal, encoded-slash and symlink protections.
+- Per-mount `ContentPolicy` with `allowedExtensions` / `allowedMimeTypes`
+  allowlists, `rejectHiddenPaths`, merged custom `headers`, per-mount
+  `cacheControl`, static or dynamic HTML CSP (`contentSecurityPolicy`,
+  `resolveContentSecurityPolicy`) and optional SVG CSP (`applyCspToSvg`).
+- `ContentSecurityPolicy.standalonePreview({required bool allowScripts})` for
+  strict HTML/SVG preview documents with an explicit script toggle.
+- Raw/binary/streaming routes under `/t/<token>/routes/<name>` using
+  `OfflineResponse.bytes`, `.text`, `.json` and `.stream`. Streaming responses
+  are opened lazily with `(start, length)`, never opened for `HEAD`, `304` or
+  `416`, and support single-range slices and conditional validators.
+- Safe response header handling across sources, mounts, raw responses and
+  `OfflineHttpException`: malformed names/values are ignored and server-owned
+  headers cannot be overridden.
+- URL helpers `mountUri`, `mountBaseUrl`, `routeUri`, and `documentUri`
+  `mount:` support for building token-scoped document, book and asset URLs.
+- Reader-like integration tests covering mounted reader/repo/preview/ipynb
+  areas, media allowlists, dynamic preview CSP, JSON note/site/page/search
+  routes and an image-proxy raw route.
+
+### Changed
+
+- Static serving now flows through mounts internally while preserving the
+  existing `source:` / `/assets`, `/config` and `/api` behavior and signatures.
+- Asset responses advertise `Accept-Ranges: bytes` and support single-range
+  `Range` requests (`206 Partial Content`, `416` on unsatisfiable ranges,
+  range-aware `HEAD`).
+- Static and raw responses emit `ETag` and optional `Last-Modified`, honoring
+  `If-None-Match` and `If-Modified-Since` with `304 Not Modified`.
+- `ContentAsset` accepts optional `etag` and `lastModified`;
+  `DirectoryContentSource` derives both from file metadata and implements the
+  optional `StreamingContentSource` interface so large media streams lazily.
+
+### Fixed
+
+- CSP keyword sources such as `'none'` are now quoted correctly in generated
+  policy headers.
 
 ## 0.1.0 (2026-12-23)
 
