@@ -83,6 +83,45 @@ Map<String, OfflineJsonHandler> _routes() => {
       'badjson': (request) => Object(),
     };
 
+class _StreamOnlySource implements StreamingContentSource {
+  _StreamOnlySource(this.files);
+
+  final Map<String, ContentAsset> files;
+  int loadCalls = 0;
+  final List<({String path, int start, int? end})> reads = [];
+
+  @override
+  Future<ContentAsset?> load(String path) {
+    loadCalls++;
+    throw StateError('load() must not be called for streaming sources');
+  }
+
+  @override
+  Future<ContentFileInfo?> stat(String path) async {
+    final file = files[path];
+    if (file == null) return null;
+    return ContentFileInfo(
+      length: file.bytes.length,
+      contentType: file.contentType,
+      headers: file.headers,
+      etag: file.etag,
+      lastModified: file.lastModified,
+    );
+  }
+
+  @override
+  Future<Stream<List<int>>> openRead(
+    String path, {
+    int start = 0,
+    int? end,
+  }) async {
+    reads.add((path: path, start: start, end: end));
+    final bytes = files[path]!.bytes;
+    final stop = end ?? bytes.length;
+    return Stream.fromIterable([bytes.sublist(start, stop)]);
+  }
+}
+
 void main() {
   group('OfflineContentServer', () {
     test('serves token-scoped assets, config scripts and JSON routes',
@@ -292,6 +331,68 @@ void main() {
       );
       expect(multiple.status, 200);
       expect(multiple.body, hasLength(10));
+    });
+
+    test('streams StreamingContentSource assets lazily with ranges', () async {
+      final source = _StreamOnlySource({
+        'video.bin': ContentAsset(
+          List<int>.generate(100, (i) => i),
+          contentType: 'application/octet-stream',
+          headers: {'X-Stream': 'yes'},
+          etag: '"sv1"',
+          lastModified: DateTime.utc(2026, 12, 20, 10),
+        ),
+      });
+      final server = await OfflineContentServer.start(source: source);
+      addTearDown(server.close);
+      final uri = server.assetUri('video.bin');
+
+      final full = await _request(uri);
+      expect(full.status, 200);
+      expect(full.body, List<int>.generate(100, (i) => i));
+      expect(full.header('accept-ranges'), 'bytes');
+      expect(full.header('etag'), '"sv1"');
+      expect(full.header('x-stream'), 'yes');
+      expect(source.loadCalls, 0);
+      expect(source.reads, [(path: 'video.bin', start: 0, end: 100)]);
+
+      final range = await _request(uri, headers: {'Range': 'bytes=10-19'});
+      expect(range.status, 206);
+      expect(range.header('content-range'), 'bytes 10-19/100');
+      expect(range.body, List<int>.generate(10, (i) => i + 10));
+      expect(source.reads.last, (path: 'video.bin', start: 10, end: 20));
+
+      final head = await _request(
+        uri,
+        method: 'HEAD',
+        headers: {'Range': 'bytes=0-3'},
+      );
+      expect(head.status, 206);
+      expect(head.header('content-range'), 'bytes 0-3/100');
+      expect(head.body, isEmpty);
+      expect(source.reads, hasLength(2), reason: 'HEAD must not open the file');
+
+      final conditional = await _request(
+        uri,
+        headers: {'If-None-Match': '"sv1"'},
+      );
+      expect(conditional.status, 304);
+      expect(conditional.body, isEmpty);
+      expect(
+        source.reads,
+        hasLength(2),
+        reason: '304 must not open the file',
+      );
+
+      final unsatisfiable = await _request(
+        uri,
+        headers: {'Range': 'bytes=200-'},
+      );
+      expect(unsatisfiable.status, 416);
+      expect(source.reads, hasLength(2));
+
+      final missing = await _request(server.assetUri('missing.bin'));
+      expect(missing.status, 404);
     });
 
     test('supports ETag and If-Modified-Since conditional requests', () async {
@@ -544,6 +645,24 @@ void main() {
       expect(utf8.decode(index.bytes), contains('home'));
       expect(index.etag, isNotNull);
       expect(index.lastModified, isNotNull);
+
+      expect(source, isA<StreamingContentSource>());
+      final info = await source.stat('notes/note.md');
+      expect(info, isNotNull);
+      expect(info!.length, utf8.encode('# 标题').length);
+      expect(info.contentType, 'text/x-markdown');
+      expect(info.etag, isNotNull);
+      expect(info.lastModified, isNotNull);
+      final read = await source.openRead('notes/note.md', end: 2);
+      final firstBytes = await read.fold<List<int>>(
+        <int>[],
+        (buffer, chunk) => buffer..addAll(chunk),
+      );
+      expect(firstBytes, [0x23, 0x20]);
+      await expectLater(
+        source.openRead('notes/note.md', start: 5, end: 2),
+        throwsRangeError,
+      );
 
       final markdown = await source.load('notes/note.md');
       expect(markdown!.contentType, 'text/x-markdown');

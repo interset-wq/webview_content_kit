@@ -49,6 +49,34 @@ class ContentAsset {
   final DateTime? lastModified;
 }
 
+/// Metadata for a file served by a [StreamingContentSource].
+class ContentFileInfo {
+  const ContentFileInfo({
+    required this.length,
+    this.contentType,
+    this.headers = const {},
+    this.etag,
+    this.lastModified,
+  });
+
+  /// Total body length in bytes.
+  final int length;
+
+  /// Optional explicit content type; otherwise the server infers it from the
+  /// request path extension.
+  final String? contentType;
+
+  /// Extra response headers. Security and range/validator headers emitted by
+  /// the server win if a name collides.
+  final Map<String, String> headers;
+
+  /// Optional entity tag for conditional requests.
+  final String? etag;
+
+  /// Optional last modification time for conditional requests.
+  final DateTime? lastModified;
+}
+
 /// Default MIME types used when serving offline content.
 const Map<String, String> kDefaultMimeTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -107,6 +135,23 @@ abstract interface class ContentSource {
   Future<ContentAsset?> load(String path);
 }
 
+/// Optional source extension for files that should be streamed on demand.
+///
+/// When [OfflineContentServer] sees a source implementing this interface, it
+/// uses [stat] for headers/validators and only opens a byte range in
+/// [openRead] for responses that actually have a body (`HEAD` and `304`
+/// requests never open the file). This keeps large media/PDF assets out of
+/// memory and lets range requests transfer only the requested slice.
+abstract interface class StreamingContentSource implements ContentSource {
+  /// Metadata for [path], or `null` when the file does not exist or escapes
+  /// the source root.
+  Future<ContentFileInfo?> stat(String path);
+
+  /// Opens bytes `[start, end)` of [path]. [end] is exclusive; when omitted it
+  /// reads to the end of the file.
+  Future<Stream<List<int>>> openRead(String path, {int start = 0, int? end});
+}
+
 /// In-memory [ContentSource], convenient for tests and generated bundles.
 class MemoryContentSource implements ContentSource {
   MemoryContentSource([Map<String, ContentAsset> assets = const {}]) {
@@ -142,7 +187,10 @@ class MemoryContentSource implements ContentSource {
 
 /// Serves files from a directory while preventing path traversal and symlink
 /// escapes outside [root].
-class DirectoryContentSource implements ContentSource {
+///
+/// Implements [StreamingContentSource] so assets are opened lazily and range
+/// requests read only the requested slice.
+class DirectoryContentSource implements StreamingContentSource {
   DirectoryContentSource(
     String root, {
     Map<String, String> extraMimeTypes = const {},
@@ -167,8 +215,7 @@ class DirectoryContentSource implements ContentSource {
     }
   }
 
-  @override
-  Future<ContentAsset?> load(String path) async {
+  Future<_ResolvedFile?> _resolveFile(String path) async {
     final parts = splitContentPath(path);
     if (parts == null) return null;
     final root = await _resolveRoot();
@@ -180,21 +227,70 @@ class DirectoryContentSource implements ContentSource {
       final canonical = await file.resolveSymbolicLinks();
       final prefix = root.endsWith(separator) ? root : '$root$separator';
       if (canonical != root && !canonical.startsWith(prefix)) return null;
-      final bytes = await file.readAsBytes();
-      final modified = stat.modified.toUtc();
-      final tag = '"${stat.size.toRadixString(16)}-'
-          '${modified.millisecondsSinceEpoch.toRadixString(16)}"';
+      return _ResolvedFile(file, stat);
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  String _etag(FileStat stat) {
+    final modified = stat.modified.toUtc();
+    return '"${stat.size.toRadixString(16)}-'
+        '${modified.millisecondsSinceEpoch.toRadixString(16)}"';
+  }
+
+  @override
+  Future<ContentAsset?> load(String path) async {
+    final resolved = await _resolveFile(path);
+    if (resolved == null) return null;
+    try {
+      final bytes = await resolved.file.readAsBytes();
       return ContentAsset(
         bytes,
         contentType: lookupMimeType(
           path,
           extraMimeTypes: _extraMimeTypes,
         ),
-        etag: tag,
-        lastModified: modified,
+        etag: _etag(resolved.stat),
+        lastModified: resolved.stat.modified.toUtc(),
       );
     } on FileSystemException {
       return null;
     }
   }
+
+  @override
+  Future<ContentFileInfo?> stat(String path) async {
+    final resolved = await _resolveFile(path);
+    if (resolved == null) return null;
+    return ContentFileInfo(
+      length: resolved.stat.size,
+      contentType: lookupMimeType(path, extraMimeTypes: _extraMimeTypes),
+      etag: _etag(resolved.stat),
+      lastModified: resolved.stat.modified.toUtc(),
+    );
+  }
+
+  @override
+  Future<Stream<List<int>>> openRead(
+    String path, {
+    int start = 0,
+    int? end,
+  }) async {
+    final resolved = await _resolveFile(path);
+    if (resolved == null) {
+      throw FileSystemException('File not found or outside root', path);
+    }
+    final size = resolved.stat.size;
+    final stop = end ?? size;
+    RangeError.checkValidRange(start, stop, size);
+    return resolved.file.openRead(start, stop);
+  }
+}
+
+class _ResolvedFile {
+  const _ResolvedFile(this.file, this.stat);
+
+  final File file;
+  final FileStat stat;
 }

@@ -12,6 +12,10 @@
   and `If-Modified-Since` with `304 Not Modified`.
 - `ContentAsset` accepts optional `etag` and `lastModified`, and
   `DirectoryContentSource` derives both validators from file metadata.
+- Added the optional `StreamingContentSource` interface with `stat()` and
+  range-aware `openRead()` (`ContentFileInfo`), and made
+  `DirectoryContentSource` implement it so large media is streamed lazily
+  instead of loaded whole into memory. `HEAD` and `304` never open the body.
 
 ## 0.1.0 (2026-12-23)
 

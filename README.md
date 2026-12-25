@@ -226,9 +226,14 @@ Static assets also support local media playback and caching:
   `If-None-Match` and `If-Modified-Since` returning `304 Not Modified`;
 - `DirectoryContentSource` derives validators from file size and mtime.
 
-The server still reads an asset into memory before slicing it, so streaming
-large file bodies without loading them whole is future work. It is intended
-for local offline content, not as a general-purpose public web server.
+For large media/PDF files, implement `StreamingContentSource` (or use
+`DirectoryContentSource`, which already does): the server reads metadata via
+`stat()` and opens only the requested byte range with `openRead()`. `HEAD` and
+`304` responses never open the file body, and range responses stream just that
+slice. In-memory sources can keep using `ContentSource.load()`.
+
+The server is intended for local offline content, not as a general-purpose
+public web server.
 
 ## Bridge protocol
 
@@ -249,7 +254,6 @@ Near-term ideas, driven by real usage:
   `WebViewController` extension;
 - schema/code generation for shared typed methods between Dart and JS, plus a
   small runtime payload validator;
-- streaming large file bodies without loading the whole asset into memory;
 - browser test harness (headless DOM) for page-side rendering tests;
 - optional request cancellation message and handler abort signal.
 

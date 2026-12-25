@@ -281,6 +281,35 @@ class OfflineContentServer {
       return;
     }
     final path = parts.join('/');
+    if (source is StreamingContentSource) {
+      final info = await source.stat(path);
+      if (info == null) {
+        await _plain(request, 404, 'Not Found');
+        return;
+      }
+      final contentType = info.contentType ??
+          lookupMimeType(path, extraMimeTypes: _extraMimeTypes);
+      await _respondAsset(
+        request,
+        method,
+        total: info.length,
+        contentType: contentType,
+        isHtml: contentType.toLowerCase().contains('text/html'),
+        extraHeaders: info.headers,
+        etag: info.etag,
+        lastModified: info.lastModified,
+        supportsRanges: true,
+        writeBody: (response, start, length) async {
+          final stream = await source.openRead(
+            path,
+            start: start,
+            end: start + length,
+          );
+          await response.addStream(stream);
+        },
+      );
+      return;
+    }
     final asset = await source.load(path);
     if (asset == null) {
       await _plain(request, 404, 'Not Found');
@@ -288,16 +317,23 @@ class OfflineContentServer {
     }
     final contentType = asset.contentType ??
         lookupMimeType(path, extraMimeTypes: _extraMimeTypes);
-    await _bytes(
+    await _respondAsset(
       request,
       method,
-      asset.bytes,
+      total: asset.bytes.length,
       contentType: contentType,
       isHtml: contentType.toLowerCase().contains('text/html'),
       extraHeaders: asset.headers,
-      etag: asset.etag,
+      etag: asset.etag ?? _contentEtag(asset.bytes),
       lastModified: asset.lastModified,
       supportsRanges: true,
+      writeBody: (response, start, length) async {
+        if (start == 0 && length == asset.bytes.length) {
+          response.add(asset.bytes);
+        } else {
+          response.add(asset.bytes.sublist(start, start + length));
+        }
+      },
     );
   }
 
@@ -388,9 +424,42 @@ class OfflineContentServer {
     DateTime? lastModified,
     bool supportsRanges = false,
   }) async {
+    await _respondAsset(
+      request,
+      method,
+      total: bytes.length,
+      contentType: contentType,
+      isHtml: isHtml,
+      extraHeaders: extraHeaders,
+      cacheControl: cacheControl,
+      etag: etag ?? (supportsRanges ? _contentEtag(bytes) : null),
+      lastModified: lastModified,
+      supportsRanges: supportsRanges,
+      writeBody: (response, start, length) async {
+        if (start == 0 && length == bytes.length) {
+          response.add(bytes);
+        } else {
+          response.add(bytes.sublist(start, start + length));
+        }
+      },
+    );
+  }
+
+  Future<void> _respondAsset(
+    HttpRequest request,
+    String method, {
+    required int total,
+    required String contentType,
+    required bool isHtml,
+    required Map<String, String> extraHeaders,
+    required String? etag,
+    required DateTime? lastModified,
+    required bool supportsRanges,
+    required Future<void> Function(HttpResponse response, int start, int length)
+        writeBody,
+    String? cacheControl,
+  }) async {
     final response = request.response;
-    final total = bytes.length;
-    final effectiveEtag = etag ?? (supportsRanges ? _contentEtag(bytes) : null);
     final modifiedUtc = lastModified?.toUtc();
     final lastModifiedHeader =
         modifiedUtc == null ? null : HttpDate.format(modifiedUtc);
@@ -414,13 +483,13 @@ class OfflineContentServer {
     if (isHtml && csp != null) {
       response.headers.set('Content-Security-Policy', csp.headerValue);
     }
-    if (effectiveEtag != null) response.headers.set('ETag', effectiveEtag);
+    if (etag != null) response.headers.set('ETag', etag);
     if (lastModifiedHeader != null) {
       response.headers.set('Last-Modified', lastModifiedHeader);
     }
     if (supportsRanges) response.headers.set('Accept-Ranges', 'bytes');
 
-    if (supportsRanges && _isNotModified(request, effectiveEtag, modifiedUtc)) {
+    if (supportsRanges && _isNotModified(request, etag, modifiedUtc)) {
       response.statusCode = HttpStatus.notModified;
       await response.close();
       return;
@@ -428,7 +497,6 @@ class OfflineContentServer {
 
     var start = 0;
     var end = total - 1;
-    var partial = false;
     if (supportsRanges) {
       final rangeHeader = request.headers.value('range');
       if (rangeHeader != null) {
@@ -452,7 +520,6 @@ class OfflineContentServer {
           case _RangeKind.satisfiable:
             start = parsedRange.start;
             end = parsedRange.end;
-            partial = true;
             response.statusCode = HttpStatus.partialContent;
             response.headers.set('Content-Range', 'bytes $start-$end/$total');
         }
@@ -461,11 +528,7 @@ class OfflineContentServer {
     final length = total == 0 ? 0 : end - start + 1;
     response.contentLength = length;
     if (method != 'HEAD' && length > 0) {
-      if (partial) {
-        response.add(bytes.sublist(start, end + 1));
-      } else {
-        response.add(bytes);
-      }
+      await writeBody(response, start, length);
     }
     await response.close();
   }
