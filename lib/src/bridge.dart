@@ -10,12 +10,33 @@ import 'transport.dart';
 /// error code returned to the caller.
 typedef BridgeHandler = FutureOr<Object?> Function(Object? params);
 
+/// Handles one incoming request and receives an abort signal in [context].
+typedef BridgeCancellableHandler = FutureOr<Object?> Function(
+  Object? params,
+  BridgeRequestContext context,
+);
+
 class _PendingCall {
   _PendingCall(this.method, this.completer, this.timer);
 
   final String method;
   final Completer<Object?> completer;
   final Timer timer;
+  void Function()? removeAbortListener;
+
+  void cleanup() {
+    timer.cancel();
+    final remove = removeAbortListener;
+    removeAbortListener = null;
+    remove?.call();
+  }
+}
+
+class _IncomingRequest {
+  _IncomingRequest(this.method);
+
+  final String method;
+  final BridgeAbortController controller = BridgeAbortController();
 }
 
 /// Host-side endpoint of the versioned JSON bridge.
@@ -33,7 +54,11 @@ class BridgeEndpoint {
     this.defaultTimeout = kDefaultBridgeTimeout,
     this.onProtocolError,
   })  : _transport = transport,
-        capabilities = List.unmodifiable(capabilities) {
+        capabilities = List.unmodifiable([
+          ...capabilities,
+          if (!capabilities.contains(kBridgeCancelCapability))
+            kBridgeCancelCapability,
+        ]) {
     // Avoid unhandled-error noise when callers only listen later or not at
     // all; awaiting `ready` still receives the error.
     unawaited(_ready.future.then<void>((_) {}, onError: (Object _) {}));
@@ -50,8 +75,10 @@ class BridgeEndpoint {
   /// back to the peer. Useful for host diagnostics.
   final void Function(Object error, Object? raw)? onProtocolError;
 
-  final Map<String, BridgeHandler> _methods = {};
+  final Map<String, BridgeCancellableHandler> _methods = {};
   final Map<String, _PendingCall> _pending = {};
+  final Map<String, _IncomingRequest> _incoming = {};
+  List<String> _runtimeCapabilities = const [];
   final StreamController<BridgeEvent> _events =
       StreamController<BridgeEvent>.broadcast();
   final Completer<BridgeSession> _ready = Completer<BridgeSession>();
@@ -74,6 +101,18 @@ class BridgeEndpoint {
 
   /// Registers [handler] under [method]. Returns an unregister callback.
   void Function() registerMethod(String method, BridgeHandler handler) {
+    return registerCancellableMethod(
+      method,
+      (params, context) => handler(params),
+    );
+  }
+
+  /// Registers a handler that receives a [BridgeRequestContext] containing an
+  /// abort signal for remote cancellations and disposal.
+  void Function() registerCancellableMethod(
+    String method,
+    BridgeCancellableHandler handler,
+  ) {
     if (method.isEmpty) {
       throw ArgumentError.value(method, 'method', 'Must not be empty');
     }
@@ -90,7 +129,7 @@ class BridgeEndpoint {
     required Object? Function(R result) encodeResult,
     required FutureOr<R> Function(P params) handler,
   }) {
-    return registerMethod(method, (rawParams) async {
+    return registerCancellableMethod(method, (rawParams, context) async {
       final P params;
       try {
         params = decodeParams(rawParams);
@@ -105,11 +144,40 @@ class BridgeEndpoint {
     });
   }
 
+  /// Registers a typed handler that also receives a cancellable context.
+  void Function() registerTypedCancellable<P, R>(
+    String method, {
+    required P Function(Object? params) decodeParams,
+    required Object? Function(R result) encodeResult,
+    required FutureOr<R> Function(P params, BridgeRequestContext context)
+        handler,
+  }) {
+    return registerCancellableMethod(method, (rawParams, context) async {
+      final P params;
+      try {
+        params = decodeParams(rawParams);
+      } on Object catch (error) {
+        throw BridgeException(
+          'invalid-params',
+          'Invalid params for "$method": $error',
+        );
+      }
+      final result = await handler(params, context);
+      return encodeResult(result);
+    });
+  }
+
   /// Sends a request to [method] and resolves with its decoded JSON result.
+  ///
+  /// When [signal] is aborted before a response arrives, the call fails with
+  /// [BridgeCancelledException] and, if the remote endpoint advertised the
+  /// `cancel` capability, a `cancel` message is sent for [id]. Late responses
+  /// are ignored. Local timeouts remain local and do not cancel the handler.
   Future<Object?> call(
     String method, {
     Object? params,
     Duration? timeout,
+    BridgeAbortSignal? signal,
   }) {
     if (_disposed) return Future<Object?>.error(BridgeDisposedException());
     final protocol = _protocol;
@@ -125,6 +193,11 @@ class BridgeEndpoint {
     if (effectiveTimeout <= Duration.zero) {
       return Future<Object?>.error(
         ArgumentError.value(timeout, 'timeout', 'Must be positive'),
+      );
+    }
+    if (signal?.isAborted ?? false) {
+      return Future<Object?>.error(
+        _cancelledException(method, signal!.reason),
       );
     }
     final id = 'h-${++_requestCounter}';
@@ -146,14 +219,30 @@ class BridgeEndpoint {
       );
     }
     final completer = Completer<Object?>();
+    late final _PendingCall pending;
     final timer = Timer(effectiveTimeout, () {
-      final pending = _pending.remove(id);
-      if (pending == null) return;
-      pending.completer.completeError(
-        BridgeTimeoutException(method, effectiveTimeout),
-      );
+      if (!identical(_pending[id], pending)) return;
+      _pending.remove(id);
+      pending.cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(
+          BridgeTimeoutException(method, effectiveTimeout),
+        );
+      }
     });
-    _pending[id] = _PendingCall(method, completer, timer);
+    pending = _PendingCall(method, completer, timer);
+    _pending[id] = pending;
+    if (signal != null) {
+      pending.removeAbortListener = signal.onAbort(() {
+        if (!identical(_pending[id], pending)) return;
+        _pending.remove(id);
+        pending.cleanup();
+        if (!completer.isCompleted) {
+          completer.completeError(_cancelledException(method, signal.reason));
+        }
+        _sendCancel(id, signal.reason);
+      });
+    }
     unawaited(_sendRequest(payload, id, method));
     return completer.future;
   }
@@ -164,8 +253,14 @@ class BridgeEndpoint {
     Object? params,
     required R Function(Object? result) decode,
     Duration? timeout,
+    BridgeAbortSignal? signal,
   }) async {
-    final result = await call(method, params: params, timeout: timeout);
+    final result = await call(
+      method,
+      params: params,
+      timeout: timeout,
+      signal: signal,
+    );
     try {
       return decode(result);
     } on Object catch (error) {
@@ -176,13 +271,43 @@ class BridgeEndpoint {
     }
   }
 
+  BridgeCancelledException _cancelledException(String method, Object? reason) {
+    if (reason is String && reason.isNotEmpty) {
+      return BridgeCancelledException(
+        'Request "$method" was cancelled: $reason',
+      );
+    }
+    return BridgeCancelledException('Request "$method" was cancelled');
+  }
+
+  void _sendCancel(String id, Object? reason) {
+    final protocol = _protocol;
+    if (protocol == null) return;
+    if (!_runtimeCapabilities.contains(kBridgeCancelCapability)) return;
+    final payload = jsonEncode({
+      'kind': 'cancel',
+      'v': protocol,
+      'id': id,
+      if (reason is String && reason.isNotEmpty) 'reason': reason,
+    });
+    unawaited(_sendCancelMessage(payload));
+  }
+
+  Future<void> _sendCancelMessage(String payload) async {
+    try {
+      await _transport.send(payload);
+    } on Object catch (error) {
+      _report(BridgeTransportException(error), null);
+    }
+  }
+
   Future<void> _sendRequest(String payload, String id, String method) async {
     try {
       await _transport.send(payload);
     } on Object catch (error) {
       final pending = _pending.remove(id);
       if (pending == null) return;
-      pending.timer.cancel();
+      pending.cleanup();
       if (!pending.completer.isCompleted) {
         pending.completer.completeError(BridgeTransportException(error));
       }
@@ -265,6 +390,8 @@ class BridgeEndpoint {
         unawaited(_handleRequest(map));
       case 'response':
         _handleResponse(map);
+      case 'cancel':
+        _handleCancel(map);
       case 'event':
         _handleEvent(map);
       default:
@@ -315,6 +442,7 @@ class BridgeEndpoint {
       return;
     }
     final negotiated = high;
+    _runtimeCapabilities = asStringList(map['capabilities']);
     _protocol = negotiated;
     try {
       await _transport.send(
@@ -387,17 +515,32 @@ class BridgeEndpoint {
       );
       return;
     }
+    final active = _IncomingRequest(method);
+    _incoming[id] = active;
+    final context = BridgeRequestContext(
+      id: id,
+      method: method,
+      signal: active.controller.signal,
+    );
     Object? result;
     try {
-      result = await handler(map['params']);
+      result = await handler(map['params'], context);
     } on BridgeException catch (error) {
+      if (!identical(_incoming[id], active)) return;
+      _incoming.remove(id);
+      if (active.controller.isAborted) return;
       await _respondError(id, error.code, error.message, error.data);
       return;
     } on Object catch (error) {
+      if (!identical(_incoming[id], active)) return;
+      _incoming.remove(id);
+      if (active.controller.isAborted) return;
       await _respondError(id, 'handler-error', error.toString());
       return;
     }
-    if (_disposed) return;
+    if (!identical(_incoming[id], active)) return;
+    _incoming.remove(id);
+    if (active.controller.isAborted || _disposed) return;
     final String payload;
     try {
       payload = jsonEncode({
@@ -465,6 +608,30 @@ class BridgeEndpoint {
     }
   }
 
+  void _handleCancel(Map<String, Object?> map) {
+    if (map['v'] != _protocol) {
+      _report(
+        BridgeProtocolException(
+          'Protocol version mismatch: expected $_protocol, got ${map['v']}',
+        ),
+        map,
+      );
+      return;
+    }
+    final id = map['id'];
+    if (id is! String || id.isEmpty) {
+      _report(BridgeProtocolException('Malformed cancel message'), map);
+      return;
+    }
+    final active = _incoming.remove(id);
+    if (active == null) return; // Late cancel after completion or unknown id.
+    final reason = map['reason'];
+    final message = reason is String && reason.isNotEmpty
+        ? 'Request "${active.method}" was cancelled: $reason'
+        : 'Request "${active.method}" was cancelled';
+    active.controller.abort(BridgeCancelledException(message));
+  }
+
   void _handleResponse(Map<String, Object?> map) {
     final id = map['id'];
     if (id is! String || id.isEmpty) {
@@ -472,8 +639,8 @@ class BridgeEndpoint {
       return;
     }
     final pending = _pending.remove(id);
-    if (pending == null) return; // Late response after timeout/dispose.
-    pending.timer.cancel();
+    if (pending == null) return; // Late response after timeout/cancel/dispose.
+    pending.cleanup();
     if (_disposed) {
       if (!pending.completer.isCompleted) {
         pending.completer.completeError(BridgeDisposedException());
@@ -578,10 +745,15 @@ class BridgeEndpoint {
     final pending = _pending.values.toList(growable: false);
     _pending.clear();
     for (final call in pending) {
-      call.timer.cancel();
+      call.cleanup();
       if (!call.completer.isCompleted) {
         call.completer.completeError(BridgeDisposedException());
       }
+    }
+    final incoming = _incoming.values.toList(growable: false);
+    _incoming.clear();
+    for (final request in incoming) {
+      request.controller.abort(BridgeDisposedException());
     }
     if (!_events.isClosed) await _events.close();
   }

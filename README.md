@@ -246,7 +246,55 @@ If you use another WebView plugin, implement `BridgeTransport` with your
 `evaluateJavascript` function and forward channel messages to
 `bridge.handleMessage`.
 
-### 4. Test without a WebView
+### 4. Cancel in-flight requests
+
+Both endpoints advertise the `"cancel"` capability during the handshake. When
+the peer also advertises it, cancelling an in-flight call sends a `cancel`
+message and aborts the remote handler's signal:
+
+```dart
+// Dart host cancelling a request to the page.
+final controller = BridgeAbortController();
+final pending = bridge.call(
+  'render',
+  params: {'path': 'README.md'},
+  signal: controller.signal,
+);
+controller.abort('user navigated away');
+
+// Dart host handling a request the page can cancel.
+final unregister = bridge.registerCancellableMethod('save', (params, context) {
+  context.signal.onAbort(() {
+    // stop async work; context.signal.reason is a BridgeCancelledException
+  });
+  return saveDocument(params);
+});
+```
+
+```js
+// Page runtime cancelling a request to the Dart host.
+const controller = new AbortController();
+const pending = kit.call('host.save', { text }, { signal: controller.signal });
+controller.abort('user navigated away');
+
+// Page runtime handling a request the host can cancel.
+kit.registerMethod('render', async (params, context) => {
+  // context = { method, id, signal } where signal is a standard AbortSignal
+  context.signal.addEventListener('abort', () => {
+    // stop async work; context.signal.reason.code is 'cancelled' or 'disposed'
+  });
+  return render(params);
+});
+```
+
+Cancellation rejects the local call with code `cancelled` and ignores late
+responses safely. Local timeouts still do not cancel remote handlers. If a
+peer does not advertise `"cancel"` (for example an older runtime or host),
+cancellation stays local and no `cancel` message is sent, preserving v1
+compatibility. See [doc/protocol.md](doc/protocol.md#cancellation) for the
+message format and error semantics.
+
+### 5. Test without a WebView
 
 ```bash
 dart pub get
@@ -463,9 +511,14 @@ handshake, error codes and compatibility rules. In short:
 
 - Runtime sends `hello` with supported protocol range and capabilities.
 - Host answers `welcome` with the highest common version, or `reject`.
-- After handshake both sides can send `request` / `response` / `event`.
+- After handshake both sides can send `request` / `response` / `cancel` /
+  `event`.
 - IDs are local strings (`h-1` host, `r-1` runtime); timeouts reject locally
   and late responses are ignored.
+- Cancellation uses the negotiated `"cancel"` capability: aborting an outgoing
+  call rejects it with `cancelled` and sends a `cancel` message only when the
+  peer advertised support; remote handlers receive an `AbortSignal` /
+  `BridgeAbortSignal` to stop async work.
 
 ## Roadmap
 
@@ -476,7 +529,6 @@ Near-term ideas, driven by real usage:
 - schema/code generation for shared typed methods between Dart and JS, plus a
   small runtime payload validator;
 - browser test harness (headless DOM) for page-side rendering tests;
-- optional request cancellation message and handler abort signal;
 - optional wildcard/prefix raw route handlers if app adapters need them.
 
 ## License

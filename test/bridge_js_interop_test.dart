@@ -81,9 +81,21 @@ void main() {
       }
 
       final greetedFuture = waitForEvent('greeted');
+      final hostCancelDoneFuture = waitForEvent('hostCancelDone');
+      final hostHandlerAborted = Completer<Object?>();
       bridge.registerMethod('host.greet', (params) {
         final map = asJsonObject(params)!;
         return {'hello': map['name'], 'from': 'dart'};
+      });
+      bridge.registerCancellableMethod('host.slowAbortable', (params, context) {
+        final result = Completer<Object?>();
+        context.signal.onAbort(() {
+          if (!hostHandlerAborted.isCompleted) {
+            hostHandlerAborted.complete(context.signal.reason);
+          }
+          if (!result.isCompleted) result.complete('late-dart-result');
+        });
+        return result.future;
       });
 
       final stderrSubscription = process.stderr
@@ -100,17 +112,70 @@ void main() {
       final session = await bridge.ready.timeout(const Duration(seconds: 4));
       expect(session.protocol, 1);
       expect(session.runtime, 'interop-js/0.1.0');
-      expect(session.runtimeCapabilities, ['events', 'interop']);
+      expect(
+        session.runtimeCapabilities,
+        containsAll(['events', 'interop', kBridgeCancelCapability]),
+      );
       expect(session.host, startsWith('webview-content-kit-dart/'));
+      expect(bridge.capabilities, contains(kBridgeCancelCapability));
       expect(bridge.protocol, 1);
 
       final greeted = asJsonObject(await greetedFuture)!;
       expect(greeted['protocol'], 1);
       expect(greeted['host'], session.host);
+      expect(
+        greeted['capabilities'],
+        containsAll([kBridgeCancelCapability]),
+      );
       expect(asJsonObject(greeted['greeting']), {
-        'hello': 'pullread',
+        'hello': 'webview',
         'from': 'dart',
       });
+
+      final hostCancelOutcome = asJsonObject(
+        await hostCancelDoneFuture.timeout(const Duration(seconds: 4)),
+      )!;
+      expect(hostCancelOutcome['ok'], isFalse);
+      expect(hostCancelOutcome['code'], 'cancelled');
+      final hostAbortReason = await hostHandlerAborted.future.timeout(
+        const Duration(seconds: 4),
+      );
+      expect(
+        hostAbortReason,
+        isA<BridgeCancelledException>().having(
+          (e) => e.code,
+          'code',
+          'cancelled',
+        ),
+      );
+
+      // Dart-initiated cancellation reaches the Node handler aborts signal.
+      final handlerStarted = waitForEvent('handlerStarted');
+      final handlerAborted = waitForEvent('handlerAborted');
+      final controller = BridgeAbortController();
+      final slowCall = bridge.call(
+        'slowAbortable',
+        params: {'label': 'from-dart', 'ms': 5000},
+        signal: controller.signal,
+      );
+      await handlerStarted.timeout(const Duration(seconds: 4));
+      controller.abort('dart navigated');
+      await expectLater(
+        slowCall,
+        throwsA(
+          isA<BridgeCancelledException>()
+              .having((e) => e.code, 'code', 'cancelled')
+              .having((e) => e.message, 'message', contains('dart navigated')),
+        ),
+      );
+      expect(
+        asJsonObject(await handlerAborted.timeout(const Duration(seconds: 4))),
+        {'label': 'from-dart', 'aborted': true, 'code': 'cancelled'},
+      );
+      expect(
+        await bridge.call('echo', params: {'after': 'cancel'}),
+        {'after': 'cancel'},
+      );
 
       final echo = asJsonObject(
         await bridge.call('echo', params: {'text': '你好 / task'}),
@@ -177,6 +242,9 @@ void main() {
 
       expect(events.map((event) => event.event), [
         'greeted',
+        'hostCancelDone',
+        'handlerStarted',
+        'handlerAborted',
         'progress',
         'pong',
       ]);

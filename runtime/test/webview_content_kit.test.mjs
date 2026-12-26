@@ -30,7 +30,7 @@ function sentMaps(sent) {
   return sent.map((raw) => JSON.parse(raw));
 }
 
-async function handshake(runtime, sent) {
+async function handshake(runtime, sent, hostCapabilities = ['host-cap']) {
   const ready = runtime.start();
   assert.equal(sentMaps(sent)[0].kind, 'hello');
   runtime.handleMessage(
@@ -39,7 +39,7 @@ async function handshake(runtime, sent) {
       v: 1,
       protocol: 1,
       host: 'test-host',
-      capabilities: ['host-cap'],
+      capabilities: hostCapabilities,
     })
   );
   return ready;
@@ -51,6 +51,7 @@ test('exports protocol metadata', () => {
   assert.equal(Kit.PROTOCOL_MIN, 1);
   assert.equal(Kit.PROTOCOL_MAX, 1);
   assert.equal(Kit.DEFAULT_CHANNEL, 'WebViewContentKit');
+  assert.equal(Kit.CANCEL_CAPABILITY, 'cancel');
   assert.equal(typeof Kit.createRuntime, 'function');
   assert.equal(typeof Kit.attach, 'function');
   assert.equal(typeof Kit.BridgeError, 'function');
@@ -77,7 +78,7 @@ test('handshake resolves ready and sends hello', async () => {
     runtime: 'test-runtime',
     protocolMin: 1,
     protocolMax: 1,
-    capabilities: ['events'],
+    capabilities: ['events', 'cancel'],
   });
 
   runtime.handleMessage(
@@ -505,6 +506,259 @@ test('runtime dispose rejects pending requests and ignores messages', async () =
   runtime.handleMessage(JSON.stringify({ kind: 'event', v: 1, event: 'x' }));
   assert.equal(sent.length, before);
   runtime.dispose();
+});
+
+
+test('runtime call cancellation sends cancel and ignores late response', async () => {
+  const { runtime, sent, errors } = createFakeRuntime();
+  await handshake(runtime, sent, ['host-cap', 'cancel']);
+  sent.length = 0;
+  const controller = new AbortController();
+  const pending = runtime.call('slow', null, {
+    timeoutMs: 5000,
+    signal: controller.signal,
+  });
+  const request = sentMaps(sent)[0];
+  assert.equal(request.kind, 'request');
+  controller.abort('user navigated');
+  await assert.rejects(pending, (error) => {
+    assert.ok(error instanceof Kit.BridgeError);
+    assert.equal(error.code, 'cancelled');
+    return true;
+  });
+  await flush();
+  const cancel = sentMaps(sent).find((message) => message.kind === 'cancel');
+  assert.deepEqual(cancel, {
+    kind: 'cancel',
+    v: 1,
+    id: request.id,
+    reason: 'user navigated',
+  });
+
+  // A late response for the cancelled request is ignored safely.
+  runtime.handleMessage(
+    JSON.stringify({
+      kind: 'response',
+      v: 1,
+      id: request.id,
+      ok: true,
+      result: 'late',
+    })
+  );
+  assert.equal(runtime.isReady, true);
+  assert.equal(errors.length, 0);
+
+  const next = runtime.call('echo');
+  const nextRequest = sentMaps(sent).at(-1);
+  runtime.handleMessage(
+    JSON.stringify({
+      kind: 'response',
+      v: 1,
+      id: nextRequest.id,
+      ok: true,
+      result: 'after cancel',
+    })
+  );
+  assert.equal(await next, 'after cancel');
+});
+
+test('runtime call cancellation stays local for legacy hosts', async () => {
+  const { runtime, sent } = createFakeRuntime();
+  await handshake(runtime, sent, ['events']);
+  sent.length = 0;
+  const controller = new AbortController();
+  const pending = runtime.call('slow', null, { signal: controller.signal });
+  const request = sentMaps(sent)[0];
+  controller.abort();
+  await assert.rejects(pending, (error) => {
+    assert.equal(error.code, 'cancelled');
+    return true;
+  });
+  await flush();
+  assert.equal(
+    sentMaps(sent).some((message) => message.kind === 'cancel'),
+    false
+  );
+  runtime.handleMessage(
+    JSON.stringify({
+      kind: 'response',
+      v: 1,
+      id: request.id,
+      ok: true,
+      result: 'late',
+    })
+  );
+  assert.equal(runtime.isReady, true);
+});
+
+test('runtime call validates and honors already aborted signals', async () => {
+  const { runtime, sent } = createFakeRuntime();
+  await handshake(runtime, sent, ['host-cap', 'cancel']);
+  sent.length = 0;
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(
+    runtime.call('echo', null, { signal: aborted.signal }),
+    (error) => {
+      assert.equal(error.code, 'cancelled');
+      return true;
+    }
+  );
+  await assert.rejects(
+    runtime.call('echo', null, { signal: {} }),
+    (error) => {
+      assert.equal(error.code, 'invalid-argument');
+      return true;
+    }
+  );
+  await flush();
+  assert.equal(sent.length, 0);
+});
+
+test('runtime timeouts stay local and do not send cancel', async () => {
+  const { runtime, sent } = createFakeRuntime();
+  await handshake(runtime, sent, ['host-cap', 'cancel']);
+  sent.length = 0;
+  const controller = new AbortController();
+  await assert.rejects(
+    runtime.call('slow', null, {
+      timeoutMs: 20,
+      signal: controller.signal,
+    }),
+    (error) => {
+      assert.equal(error.code, 'timeout');
+      return true;
+    }
+  );
+  await flush();
+  assert.deepEqual(
+    sentMaps(sent).map((message) => message.kind),
+    ['request']
+  );
+  // Aborting later has no effect and sends no cancel after timeout cleanup.
+  controller.abort();
+  await flush();
+  assert.deepEqual(
+    sentMaps(sent).map((message) => message.kind),
+    ['request']
+  );
+});
+
+test('incoming cancel aborts handler AbortSignal and suppresses response', async () => {
+  const { runtime, sent, errors } = createFakeRuntime();
+  await handshake(runtime, sent, ['host-cap', 'cancel']);
+  sent.length = 0;
+  let handlerSignal = null;
+  let resolveHandler;
+  runtime.registerMethod(
+    'slow',
+    (params, context) =>
+      new Promise((resolve) => {
+        handlerSignal = context.signal;
+        resolveHandler = resolve;
+      })
+  );
+  runtime.handleMessage(
+    JSON.stringify({
+      kind: 'request',
+      v: 1,
+      id: 'r1',
+      method: 'slow',
+      params: { label: 'work' },
+    })
+  );
+  await flush();
+  assert.ok(handlerSignal);
+  assert.equal(handlerSignal.aborted, false);
+  assert.equal(typeof handlerSignal.addEventListener, 'function');
+
+  runtime.handleMessage(
+    JSON.stringify({
+      kind: 'cancel',
+      v: 1,
+      id: 'r1',
+      reason: 'caller closed',
+    })
+  );
+  await flush();
+  assert.equal(handlerSignal.aborted, true);
+  assert.ok(handlerSignal.reason instanceof Kit.BridgeError);
+  assert.equal(handlerSignal.reason.code, 'cancelled');
+
+  resolveHandler('late result');
+  await flush();
+  assert.equal(
+    sentMaps(sent).some(
+      (message) => message.kind === 'response' && message.id === 'r1'
+    ),
+    false
+  );
+  assert.equal(errors.length, 0);
+
+  runtime.registerMethod('echo', (params) => params);
+  runtime.handleMessage(
+    JSON.stringify({
+      kind: 'request',
+      v: 1,
+      id: 'r2',
+      method: 'echo',
+      params: { ok: true },
+    })
+  );
+  await flush();
+  assert.deepEqual(sentMaps(sent).at(-1), {
+    kind: 'response',
+    v: 1,
+    id: 'r2',
+    ok: true,
+    result: { ok: true },
+  });
+});
+
+test('incoming cancel diagnostics: late, malformed and wrong version', async () => {
+  const { runtime, sent, errors } = createFakeRuntime();
+  await handshake(runtime, sent, ['host-cap', 'cancel']);
+  sent.length = 0;
+  runtime.handleMessage(JSON.stringify({ kind: 'cancel', v: 1, id: 'missing' }));
+  await flush();
+  assert.equal(errors.length, 0);
+  assert.equal(sent.length, 0);
+
+  runtime.handleMessage(JSON.stringify({ kind: 'cancel', v: 1, id: '' }));
+  runtime.handleMessage(
+    JSON.stringify({ kind: 'cancel', v: 99, id: 'r1' })
+  );
+  assert.equal(errors.length, 2);
+  assert.ok(errors.every((error) => error.code === 'protocol-error'));
+});
+
+test('runtime dispose aborts in-flight incoming handlers', async () => {
+  const { runtime, sent } = createFakeRuntime();
+  await handshake(runtime, sent, ['host-cap', 'cancel']);
+  sent.length = 0;
+  let handlerSignal = null;
+  runtime.registerMethod(
+    'slow',
+    (params, context) =>
+      new Promise(() => {
+        handlerSignal = context.signal;
+      })
+  );
+  runtime.handleMessage(
+    JSON.stringify({
+      kind: 'request',
+      v: 1,
+      id: 'r1',
+      method: 'slow',
+      params: null,
+    })
+  );
+  await flush();
+  runtime.dispose();
+  assert.equal(handlerSignal.aborted, true);
+  assert.equal(handlerSignal.reason.code, 'disposed');
+  await flush();
+  assert.equal(sent.length, 0);
 });
 
 test('attach wires a JavaScript channel and receive function', async () => {

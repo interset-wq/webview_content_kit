@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Optional request cancellation negotiated through the `"cancel"` capability.
+  Both the Dart and JavaScript endpoints advertise it automatically and send a
+  `cancel` message only when the remote peer advertised support, preserving v1
+  compatibility with older peers.
+- Dart cancellation APIs: `BridgeAbortController` / `BridgeAbortSignal`,
+  `BridgeCancelledException` (code `cancelled`), a `signal` option on
+  `BridgeEndpoint.call` / `callTyped`, and
+  `registerCancellableMethod` / `registerTypedCancellable` with
+  `BridgeRequestContext`.
+- JavaScript runtime cancellation APIs: `signal` support in `runtime.call`
+  options (standard `AbortSignal`) and a `signal` on the handler context
+  `{ method, id, signal }` that aborts on remote cancel or disposal.
+- Cancelled requests are removed locally, ignore late responses, and suppress
+  responses from cancelled remote handlers. Local timeouts remain local and do
+  not send `cancel`.
+- Dart unit and Node interop tests cover cancellation in both directions and
+  legacy peers without the cancellation capability.
+
 ## 0.2.0 (2026-12-25)
 
 ### Added

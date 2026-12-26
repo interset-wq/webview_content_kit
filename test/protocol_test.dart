@@ -23,6 +23,7 @@ class FakeTransport implements BridgeTransport {
 Future<BridgeEndpoint> _readyEndpoint(
   FakeTransport transport, {
   List<String> capabilities = const [],
+  List<String> runtimeCapabilities = const ['events'],
   void Function(Object error, Object? raw)? onProtocolError,
 }) async {
   final endpoint = BridgeEndpoint(
@@ -37,7 +38,7 @@ Future<BridgeEndpoint> _readyEndpoint(
       'runtime': 'test-runtime/1.0',
       'protocolMin': 1,
       'protocolMax': 1,
-      'capabilities': ['events'],
+      'capabilities': runtimeCapabilities,
     }),
   );
   await ready;
@@ -78,7 +79,7 @@ void main() {
       expect(welcome['kind'], 'welcome');
       expect(welcome['v'], 1);
       expect(welcome['protocol'], 1);
-      expect(welcome['capabilities'], ['host-capability']);
+      expect(welcome['capabilities'], ['host-capability', 'cancel']);
     });
 
     test('rejects incompatible protocol version', () async {
@@ -605,6 +606,335 @@ void main() {
       );
       await endpoint.dispose();
       await rejected;
+    });
+  });
+
+  group('cancellation', () {
+    test('outgoing cancellation sends cancel and ignores late response',
+        () async {
+      final transport = FakeTransport();
+      final endpoint = await _readyEndpoint(
+        transport,
+        runtimeCapabilities: ['events', kBridgeCancelCapability],
+      );
+      transport.sent.clear();
+      final controller = BridgeAbortController();
+      final future = endpoint.call('slow', signal: controller.signal);
+      final cancelled = expectLater(
+        future,
+        throwsA(
+          isA<BridgeCancelledException>()
+              .having((e) => e.code, 'code', 'cancelled')
+              .having((e) => e.message, 'message', contains('navigated away')),
+        ),
+      );
+      await _flush();
+      final request = transport.sentMaps.single;
+      expect(request['kind'], 'request');
+
+      controller.abort('navigated away');
+      await cancelled;
+      await _flush();
+      expect(transport.sentMaps[1], {
+        'kind': 'cancel',
+        'v': 1,
+        'id': request['id'],
+        'reason': 'navigated away',
+      });
+
+      // A late response for the cancelled ID is ignored safely.
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'response',
+          'v': 1,
+          'id': request['id'],
+          'ok': true,
+          'result': 'late',
+        }),
+      );
+      await _flush();
+      expect(endpoint.isReady, isTrue);
+      expect(endpoint.protocol, 1);
+
+      transport.sent.clear();
+      final next = endpoint.call('echo');
+      await _flush();
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'response',
+          'v': 1,
+          'id': transport.sentMaps.single['id'],
+          'ok': true,
+          'result': 'after cancel',
+        }),
+      );
+      expect(await next, 'after cancel');
+    });
+
+    test('outgoing cancellation stays local for legacy peers', () async {
+      final transport = FakeTransport();
+      final endpoint = await _readyEndpoint(transport);
+      transport.sent.clear();
+      final controller = BridgeAbortController();
+      final future = endpoint.call('slow', signal: controller.signal);
+      final cancelled = expectLater(
+        future,
+        throwsA(
+          isA<BridgeCancelledException>().having(
+            (e) => e.code,
+            'code',
+            'cancelled',
+          ),
+        ),
+      );
+      await _flush();
+      final request = transport.sentMaps.single;
+      expect(request['kind'], 'request');
+
+      controller.abort();
+      await cancelled;
+      await _flush();
+      expect(transport.sentMaps.where((m) => m['kind'] == 'cancel'), isEmpty);
+
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'response',
+          'v': 1,
+          'id': request['id'],
+          'ok': true,
+          'result': 'late',
+        }),
+      );
+      await _flush();
+      transport.sent.clear();
+      final next = endpoint.call('echo');
+      await _flush();
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'response',
+          'v': 1,
+          'id': transport.sentMaps.single['id'],
+          'ok': true,
+          'result': 'after',
+        }),
+      );
+      expect(await next, 'after');
+    });
+
+    test('already aborted signal rejects without sending a request', () async {
+      final transport = FakeTransport();
+      final endpoint = await _readyEndpoint(
+        transport,
+        runtimeCapabilities: ['events', kBridgeCancelCapability],
+      );
+      transport.sent.clear();
+      final controller = BridgeAbortController()..abort();
+      await expectLater(
+        endpoint.call('echo', signal: controller.signal),
+        throwsA(
+          isA<BridgeCancelledException>().having(
+            (e) => e.code,
+            'code',
+            'cancelled',
+          ),
+        ),
+      );
+      await _flush();
+      expect(transport.sent, isEmpty);
+    });
+
+    test('local timeouts do not send cancel messages', () async {
+      final transport = FakeTransport();
+      final endpoint = await _readyEndpoint(
+        transport,
+        runtimeCapabilities: ['events', kBridgeCancelCapability],
+      );
+      transport.sent.clear();
+      await expectLater(
+        endpoint.call('slow', timeout: const Duration(milliseconds: 20)),
+        throwsA(isA<BridgeTimeoutException>()),
+      );
+      await _flush();
+      expect(transport.sentMaps.single['kind'], 'request');
+      expect(transport.sentMaps.where((m) => m['kind'] == 'cancel'), isEmpty);
+    });
+
+    test('incoming cancel aborts handler signal and suppresses response',
+        () async {
+      final transport = FakeTransport();
+      final endpoint = await _readyEndpoint(transport);
+      transport.sent.clear();
+      BridgeAbortSignal? signal;
+      final handlerResult = Completer<Object?>();
+      endpoint.registerCancellableMethod('slow', (params, context) {
+        signal = context.signal;
+        return handlerResult.future;
+      });
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'request',
+          'v': 1,
+          'id': 'r1',
+          'method': 'slow',
+          'params': {'label': 'work'},
+        }),
+      );
+      await _flush();
+      expect(signal, isNotNull);
+      expect(signal!.isAborted, isFalse);
+
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'cancel',
+          'v': 1,
+          'id': 'r1',
+          'reason': 'caller navigated',
+        }),
+      );
+      await _flush();
+      expect(signal!.isAborted, isTrue);
+      expect(
+        signal!.reason,
+        isA<BridgeCancelledException>().having(
+          (e) => e.code,
+          'code',
+          'cancelled',
+        ),
+      );
+
+      handlerResult.complete('late result');
+      await _flush();
+      expect(
+        transport.sentMaps.where(
+          (m) => m['kind'] == 'response' && m['id'] == 'r1',
+        ),
+        isEmpty,
+      );
+
+      endpoint.registerMethod('echo', (params) => params);
+      transport.sent.clear();
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'request',
+          'v': 1,
+          'id': 'r2',
+          'method': 'echo',
+          'params': {'ok': true},
+        }),
+      );
+      await _flush();
+      expect(transport.sentMaps.single, {
+        'kind': 'response',
+        'v': 1,
+        'id': 'r2',
+        'ok': true,
+        'result': {'ok': true},
+      });
+    });
+
+    test('typed cancellable handler decodes params and gets signal', () async {
+      final transport = FakeTransport();
+      final endpoint = await _readyEndpoint(transport);
+      transport.sent.clear();
+      BridgeAbortSignal? signal;
+      endpoint.registerTypedCancellable<int, int>(
+        'double',
+        decodeParams: (params) => params! as int,
+        encodeResult: (result) => result,
+        handler: (params, context) {
+          signal = context.signal;
+          return params * 2;
+        },
+      );
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'request',
+          'v': 1,
+          'id': 'r1',
+          'method': 'double',
+          'params': 21,
+        }),
+      );
+      await _flush();
+      expect(signal, isNotNull);
+      expect(signal!.isAborted, isFalse);
+      expect(transport.sentMaps.single['result'], 42);
+    });
+
+    test('cancel diagnostics: late, unknown, malformed and wrong version',
+        () async {
+      final transport = FakeTransport();
+      final errors = <Object>[];
+      final endpoint = await _readyEndpoint(
+        transport,
+        onProtocolError: (error, raw) => errors.add(error),
+      );
+      transport.sent.clear();
+      // Unknown ID: silently ignored.
+      endpoint.handleMessage(
+        jsonEncode({'kind': 'cancel', 'v': 1, 'id': 'missing'}),
+      );
+      await _flush();
+      expect(errors, isEmpty);
+      expect(transport.sent, isEmpty);
+
+      // Malformed ID.
+      endpoint.handleMessage(
+        jsonEncode({'kind': 'cancel', 'v': 1, 'id': ''}),
+      );
+      // Wrong protocol version.
+      endpoint.handleMessage(
+        jsonEncode({'kind': 'cancel', 'v': 99, 'id': 'r1'}),
+      );
+      await _flush();
+      expect(errors.length, 2);
+      expect(errors, everyElement(isA<BridgeProtocolException>()));
+
+      // Late cancel after the handler already responded is ignored.
+      endpoint.registerMethod('echo', (params) => params);
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'request',
+          'v': 1,
+          'id': 'r1',
+          'method': 'echo',
+          'params': 1,
+        }),
+      );
+      await _flush();
+      endpoint.handleMessage(
+        jsonEncode({'kind': 'cancel', 'v': 1, 'id': 'r1'}),
+      );
+      await _flush();
+      expect(errors.length, 2);
+      expect(transport.sentMaps.single['ok'], isTrue);
+    });
+
+    test('dispose aborts in-flight incoming handlers', () async {
+      final transport = FakeTransport();
+      final endpoint = await _readyEndpoint(transport);
+      transport.sent.clear();
+      BridgeAbortSignal? signal;
+      final handlerResult = Completer<Object?>();
+      endpoint.registerCancellableMethod('slow', (params, context) {
+        signal = context.signal;
+        return handlerResult.future;
+      });
+      endpoint.handleMessage(
+        jsonEncode({
+          'kind': 'request',
+          'v': 1,
+          'id': 'r1',
+          'method': 'slow',
+        }),
+      );
+      await _flush();
+      await endpoint.dispose();
+      expect(signal!.isAborted, isTrue);
+      expect(signal!.reason, isA<BridgeDisposedException>());
+      handlerResult.complete('late');
+      await _flush();
+      expect(transport.sent, isEmpty);
     });
   });
 }

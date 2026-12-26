@@ -19,6 +19,7 @@
   var DEFAULT_CHANNEL = 'WebViewContentKit';
   var DEFAULT_RECEIVE = '__webviewContentKitReceive';
   var DEFAULT_TIMEOUT_MS = 10000;
+  var CANCEL_CAPABILITY = 'cancel';
 
   class BridgeError extends Error {
     constructor(code, message, data) {
@@ -73,6 +74,9 @@
       throw new RangeError('Invalid protocolMin/protocolMax range');
     }
     var capabilities = stringList(options.capabilities);
+    if (capabilities.indexOf(CANCEL_CAPABILITY) === -1) {
+      capabilities.push(CANCEL_CAPABILITY);
+    }
     var defaultTimeoutMs =
       typeof options.defaultTimeoutMs === 'number' &&
       isFinite(options.defaultTimeoutMs) &&
@@ -91,6 +95,8 @@
     var handlers = new Map();
     var listeners = new Map();
     var pendingCalls = new Map();
+    var activeRequests = new Map();
+    var hostCapabilities = [];
     var requestCounter = 0;
     var protocol = null;
     var state = 'idle';
@@ -191,6 +197,7 @@
       }
       protocol = selected;
       state = 'ready';
+      hostCapabilities = stringList(message.capabilities);
       resolveReady({
         protocol: protocol,
         runtime: runtimeName,
@@ -198,7 +205,7 @@
           typeof message.host === 'string' && message.host
             ? message.host
             : 'unknown',
-        hostCapabilities: stringList(message.capabilities),
+        hostCapabilities: hostCapabilities.slice(),
       });
     }
 
@@ -289,6 +296,35 @@
       });
     }
 
+    function sendCancel(id, reason) {
+      if (hostCapabilities.indexOf(CANCEL_CAPABILITY) === -1) return;
+      if (protocol === null || disposed) return;
+      var payload = { kind: 'cancel', v: protocol, id: id };
+      if (typeof reason === 'string' && reason) payload.reason = reason;
+      var raw;
+      try {
+        raw = JSON.stringify(payload);
+      } catch (error) {
+        report(
+          new BridgeError(
+            'protocol-error',
+            'Failed to encode cancel message: ' + errorMessage(error)
+          ),
+          null
+        );
+        return;
+      }
+      safeSend(raw).catch(function (error) {
+        report(
+          new BridgeError(
+            'transport-error',
+            'Failed to send cancel message: ' + errorMessage(error)
+          ),
+          null
+        );
+      });
+    }
+
     async function handleRequest(message) {
       if (disposed) return;
       var id = message.id;
@@ -336,27 +372,72 @@
         );
         return;
       }
+      var active = {
+        method: message.method,
+        controller: new AbortController(),
+      };
+      activeRequests.set(id, active);
+      var context = {
+        method: message.method,
+        id: id,
+        signal: active.controller.signal,
+      };
       var result;
       try {
-        result = await handler(message.params, {
-          method: message.method,
-          id: id,
-        });
+        result = await handler(message.params, context);
       } catch (error) {
+        if (activeRequests.get(id) !== active) return;
+        activeRequests.delete(id);
+        if (active.controller.signal.aborted || disposed) return;
         if (error instanceof BridgeError) {
-          await respondError(
-            id,
-            error.code,
-            error.message,
-            error.data
-          );
+          await respondError(id, error.code, error.message, error.data);
         } else {
           await respondError(id, 'handler-error', errorMessage(error));
         }
         return;
       }
-      if (disposed) return;
+      if (activeRequests.get(id) !== active) return;
+      activeRequests.delete(id);
+      if (active.controller.signal.aborted || disposed) return;
       await respondOk(id, result);
+    }
+
+    function handleCancel(message) {
+      if (protocol === null || message.v !== protocol) {
+        protocolError(
+          'Protocol version mismatch: expected ' +
+            String(protocol) +
+            ', got ' +
+            String(message.v),
+          message
+        );
+        return;
+      }
+      if (typeof message.id !== 'string' || !message.id) {
+        protocolError('Malformed cancel message', message);
+        return;
+      }
+      var active = activeRequests.get(message.id);
+      if (!active) return; // Late cancel after completion or unknown id.
+      activeRequests.delete(message.id);
+      var reason =
+        typeof message.reason === 'string' && message.reason
+          ? new BridgeError(
+              'cancelled',
+              'Request "' +
+                active.method +
+                '" was cancelled: ' +
+                message.reason
+            )
+          : new BridgeError(
+              'cancelled',
+              'Request "' + active.method + '" was cancelled'
+            );
+      try {
+        active.controller.abort(reason);
+      } catch (_) {
+        active.controller.abort();
+      }
     }
 
     function handleResponse(message) {
@@ -366,9 +447,13 @@
         return;
       }
       var pending = pendingCalls.get(id);
-      if (!pending) return; // Late response after timeout/dispose.
+      if (!pending) return; // Late response after timeout/cancel/dispose.
       pendingCalls.delete(id);
       clearTimeout(pending.timer);
+      if (pending.signal && pending.abortListener) {
+        pending.signal.removeEventListener('abort', pending.abortListener);
+      }
+      pending.abortListener = null;
       if (disposed) {
         pending.reject(
           new BridgeError('disposed', 'Bridge runtime is disposed')
@@ -481,6 +566,9 @@
         case 'response':
           handleResponse(message);
           break;
+        case 'cancel':
+          handleCancel(message);
+          break;
         case 'event':
           handleEvent(message);
           break;
@@ -537,6 +625,29 @@
           );
           return;
         }
+        var signal = callOptions ? callOptions.signal : undefined;
+        if (
+          signal !== undefined &&
+          signal !== null &&
+          (typeof signal !== 'object' ||
+            typeof signal.aborted !== 'boolean' ||
+            typeof signal.addEventListener !== 'function' ||
+            typeof signal.removeEventListener !== 'function')
+        ) {
+          reject(
+            new BridgeError('invalid-argument', 'signal must be an AbortSignal')
+          );
+          return;
+        }
+        if (signal && signal.aborted) {
+          reject(
+            new BridgeError(
+              'cancelled',
+              'Request "' + method + '" was cancelled'
+            )
+          );
+          return;
+        }
         var id = 'r-' + (++requestCounter);
         var raw;
         try {
@@ -564,10 +675,20 @@
           reject: reject,
           method: method,
           timer: null,
+          signal: signal || null,
+          abortListener: null,
         };
+        function cleanupPending() {
+          clearTimeout(pending.timer);
+          if (pending.signal && pending.abortListener) {
+            pending.signal.removeEventListener('abort', pending.abortListener);
+          }
+          pending.abortListener = null;
+        }
         pending.timer = setTimeout(function () {
           if (pendingCalls.get(id) !== pending) return;
           pendingCalls.delete(id);
+          cleanupPending();
           reject(
             new BridgeError(
               'timeout',
@@ -579,11 +700,28 @@
             )
           );
         }, timeoutMs);
+        if (signal) {
+          pending.abortListener = function () {
+            if (pendingCalls.get(id) !== pending) return;
+            pendingCalls.delete(id);
+            cleanupPending();
+            reject(
+              new BridgeError(
+                'cancelled',
+                'Request "' + method + '" was cancelled'
+              )
+            );
+            sendCancel(id, signal.reason);
+          };
+          signal.addEventListener('abort', pending.abortListener, {
+            once: true,
+          });
+        }
         pendingCalls.set(id, pending);
         safeSend(raw).catch(function (error) {
           if (pendingCalls.get(id) !== pending) return;
           pendingCalls.delete(id);
-          clearTimeout(pending.timer);
+          cleanupPending();
           var failure = new BridgeError(
             'transport-error',
             'Failed to send request "' + method + '": ' + errorMessage(error)
@@ -674,11 +812,25 @@
       rejectReady(new BridgeError('disposed', 'Bridge runtime is disposed'));
       pendingCalls.forEach(function (pending) {
         clearTimeout(pending.timer);
+        if (pending.signal && pending.abortListener) {
+          pending.signal.removeEventListener('abort', pending.abortListener);
+        }
+        pending.abortListener = null;
         pending.reject(
           new BridgeError('disposed', 'Bridge runtime is disposed')
         );
       });
       pendingCalls.clear();
+      activeRequests.forEach(function (active) {
+        try {
+          active.controller.abort(
+            new BridgeError('disposed', 'Bridge runtime is disposed')
+          );
+        } catch (_) {
+          active.controller.abort();
+        }
+      });
+      activeRequests.clear();
       handlers.clear();
       listeners.clear();
     }
@@ -792,6 +944,7 @@
     DEFAULT_CHANNEL: DEFAULT_CHANNEL,
     DEFAULT_RECEIVE: DEFAULT_RECEIVE,
     DEFAULT_TIMEOUT_MS: DEFAULT_TIMEOUT_MS,
+    CANCEL_CAPABILITY: CANCEL_CAPABILITY,
     BridgeError: BridgeError,
     createRuntime: createRuntime,
     attach: attach,

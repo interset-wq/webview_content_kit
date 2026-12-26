@@ -24,7 +24,7 @@ The page runtime initiates the handshake after `start()` is called:
   "runtime": "webview-content-kit-js/0.1.0",
   "protocolMin": 1,
   "protocolMax": 1,
-  "capabilities": ["events"]
+  "capabilities": ["events", "cancel"]
 }
 ```
 
@@ -38,7 +38,7 @@ The host picks the highest protocol version in the overlap of
   "v": 1,
   "protocol": 1,
   "host": "webview-content-kit-dart/0.1.0",
-  "capabilities": ["host-capability"]
+  "capabilities": ["host-capability", "cancel"]
 }
 ```
 
@@ -61,8 +61,12 @@ their `ready` future with a rejection error (`BridgeRejectedException` on Dart,
 are rejected with code `not-ready`.
 
 After `welcome`, both sides must include `"v": <negotiated protocol>` on every
-`request`, `response` and `event`. Mismatched versions produce a
+`request`, `response`, `cancel` and `event`. Mismatched versions produce a
 `protocol-error`.
+
+Both bundled implementations advertise the protocol capability `"cancel"`
+alongside application capabilities. Peers that do not implement cancellation
+simply do not advertise it, so no `cancel` message is ever sent to them.
 
 ## Request / response
 
@@ -107,12 +111,97 @@ replaces it with a string notice.
   that sender's in-flight requests (`h-<n>` on Dart, `r-<n>` on JS).
 - Each request has a local timeout (default 10 seconds). On expiry the caller
   rejects with code `timeout`.
-- Timeouts are local only: the remote handler is not cancelled. A response
-  arriving later is ignored safely.
+- Timeouts are local only: the remote handler is not cancelled and no `cancel`
+  message is sent. A response arriving later is ignored safely.
 - Invalid/empty method names, non-string IDs, non-encodable params/results and
   missing boolean `ok` produce `protocol-error`, `invalid-params`,
   `invalid-request` or `handler-error` errors instead of crashing the
   endpoint.
+
+### Cancellation
+
+An endpoint whose peer advertised the `"cancel"` capability in `hello` or
+`welcome` may cancel one of its in-flight requests with a fire-and-forget
+message:
+
+```json
+{
+  "kind": "cancel",
+  "v": 1,
+  "id": "h-1",
+  "reason": "user navigated away"
+}
+```
+
+`reason` is optional and, when present, is a human-readable string.
+
+- The caller removes the pending request, cancels its local timeout and
+  rejects with code `cancelled` (`BridgeCancelledException` on Dart,
+  `BridgeError` on JS). Any response that arrives later for that ID is ignored
+  safely.
+- The receiver looks up the active incoming request by `id`, aborts its
+  cancellation signal and marks the request as cancelled. No `response` is
+  sent for a cancelled request, even if the handler ignores the signal and
+  later resolves or rejects. A cancel for an unknown or already-completed ID
+  is ignored.
+- A malformed cancel (empty/non-string `id`) or a protocol version mismatch is
+  reported through `onProtocolError` and has no effect on other requests.
+- Cancellation requires the remote peer to have advertised `"cancel"`. If it
+  did not, cancellation remains local only: the caller still rejects with
+  `cancelled` and ignores a late response, but no `cancel` message is sent.
+- Disposal aborts active incoming handler signals with code `disposed` and
+  rejects pending outgoing calls with code `disposed`.
+
+Dart caller:
+
+```dart
+final controller = BridgeAbortController();
+final pending = bridge.call('render', params: {'path': 'a.md'},
+    signal: controller.signal);
+controller.abort('user navigated away');
+// pending rejects with BridgeCancelledException (code: cancelled)
+```
+
+Dart incoming handler:
+
+```dart
+bridge.registerCancellableMethod('render', (params, context) async {
+  context.signal.onAbort(() {
+    // stop async work; context.signal.reason is a BridgeCancelledException
+  });
+  // ...
+});
+```
+
+`registerTypedCancellable` provides the same `context.signal` with typed
+params/results. Existing `registerMethod` / `registerTyped` handlers keep
+their signatures and are still cancelled internally (no response is sent for
+a cancelled request).
+
+JavaScript caller and handler:
+
+```js
+const controller = new AbortController();
+const pending = runtime.call('render', { path: 'a.md' }, {
+  signal: controller.signal,
+  timeoutMs: 5000,
+});
+controller.abort('user navigated away');
+// pending rejects with BridgeError (code: 'cancelled')
+
+runtime.registerMethod('render', async (params, context) => {
+  // context = { method, id, signal }
+  context.signal.addEventListener('abort', () => {
+    // context.signal.reason is a BridgeError with code 'cancelled' or 'disposed'
+  });
+  // ...
+});
+```
+
+Existing JavaScript handlers that only accept `(params)` continue to work.
+The `signal` is a standard `AbortSignal` created per incoming request; it is
+aborted when the remote sends `cancel` or when the runtime is disposed.
+The local `timeoutMs` option remains local and does not send `cancel`.
 
 ### Standard error codes
 
@@ -121,6 +210,7 @@ replaces it with a string notice.
 | `not-ready` | Handshake has not completed |
 | `disposed` | Endpoint/runtime was disposed |
 | `timeout` | Local request timeout elapsed |
+| `cancelled` | Request was cancelled locally or by the remote endpoint |
 | `transport-error` | Sending a message failed |
 | `method-not-found` | No handler registered for the method |
 | `invalid-params` | Params could not be decoded or encoded |
@@ -155,7 +245,12 @@ Events are fire-and-forget notifications after the handshake:
   still negotiate.
 - Adding an optional message field is compatible within v1.
 - Adding a new message `kind`, changing required fields, or changing semantics
-  requires incrementing the protocol range.
+  requires incrementing the protocol range, unless the message is strictly
+  capability-gated: peers that do not advertise the capability must never
+  receive it and must behave exactly as before. The `cancel` message is such a
+  v1 extension, gated by the `"cancel"` capability. Older peers ignore unknown
+  capability strings and never advertise `"cancel"`, so new endpoints do not
+  send it to them.
 - Both implementations should expose their supported `[min, max]` range so a
   host can be upgraded before bundled page assets are updated.
 
