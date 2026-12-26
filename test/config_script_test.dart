@@ -51,13 +51,13 @@ void main() {
       final script = ConfigScript(
         path: 'ui.js',
         globals: {
-          '__PULLREAD_LANG__': 'zh',
-          '__PULLREAD_UI__': {'close': '</script> & "quoted"'},
+          '__APP_LANG__': 'zh',
+          '__APP_UI__': {'close': '</script> & "quoted"'},
         },
       );
       final output = script.render();
-      expect(output, contains('window["__PULLREAD_LANG__"] = "zh";'));
-      expect(output, contains('window["__PULLREAD_UI__"] = '));
+      expect(output, contains('window["__APP_LANG__"] = "zh";'));
+      expect(output, contains('window["__APP_UI__"] = '));
       expect(output, contains(r'\u003c/script\u003e'));
       expect(output, isNot(contains('</script>')));
       expect(output.trim().split('\n').length, 2);

@@ -15,9 +15,9 @@ reimplement by hand:
    that implements the same protocol, works under a strict CSP and can be
    tested in Node without a device or WebView.
 
-> Status: **0.2.0 experimental**. The API was shaped by real needs from the
-> PullRead app and will evolve before 1.0. The protocol version is negotiated
-> independently so incompatible changes can be rolled out safely.
+> Status: **0.3.0 experimental**. The API was shaped by real offline
+> WebView integration needs and will evolve before 1.0. The protocol version is
+> negotiated independently so incompatible changes can be rolled out safely.
 
 ## Why
 
@@ -63,18 +63,31 @@ server. Over time that grows into:
 
 ## Quick start
 
-The package is not published on pub.dev yet. Depend on it via Git:
+Add the package:
+
+```sh
+dart pub add webview_content_kit
+```
+
+Or in `pubspec.yaml`:
+
+```yaml
+dependencies:
+  webview_content_kit: ^0.3.0
+```
+
+Alternative (Git):
 
 ```yaml
 dependencies:
   webview_content_kit:
     git:
       url: https://github.com/interset-wq/webview_content_kit.git
-      ref: v0.2.0
+      ref: v0.3.0
 ```
 
 Copy `runtime/webview-content-kit.js` into your app's bundled WebView assets
-(for example `assets/reader/runtime/webview-content-kit.js`). A Flutter adapter
+(for example `assets/app/runtime/webview-content-kit.js`). A Flutter adapter
 package that bundles the asset automatically is on the roadmap.
 
 ### 1. Serve offline content
@@ -416,24 +429,26 @@ response or exception headers.
 The server is intended for local offline content, not as a general-purpose
 public web server.
 
-## Migrating a reader-like app (PullRead pattern)
+## Migrating a reader-like app
 
-PullRead's app-specific `LocalReaderServer` is a useful reference consumer.
-The kit now owns the generic HTTP mechanics, while the app keeps its domain
-logic (front matter, notebooks, book sites, search). The concrete route
-mapping is:
+An offline reader/content app usually combines a bundled frontend, local files,
+JSON APIs and one or two binary endpoints. The kit owns the generic HTTP
+mechanics; the app keeps its domain logic (parsing, indexing, search, access
+rules).
 
-| PullRead need | Current `/t/<token>/...` area | Kit 0.2.0 mapping |
+A typical route mapping:
+
+| App need | Example `/t/<token>/...` area | Kit mapping |
 | --- | --- | --- |
-| Bundled offline reader frontend | `/reader/*` | `ContentMount(prefix: 'reader', source: rootBundleSource)` |
-| Repository media with extension allowlist and symlink protection | `/repo/*` | `ContentMount(prefix: 'repo', source: DirectoryContentSource(repoRoot), policy: ContentPolicy(allowedExtensions: mediaExtensions, rejectHiddenPaths: true))` |
-| Standalone HTML/SVG preview with script toggle | `/preview/*` | `ContentMount(prefix: 'preview', ... policy: ContentPolicy(allowedExtensions: previewExtensions, rejectHiddenPaths: true, applyCspToSvg: true, resolveContentSecurityPolicy: (request, path, contentType) => ContentSecurityPolicy.standalonePreview(allowScripts: request.query('scripts') == '1')))` |
-| Notebook image side store | `/ipynb/*` | `ContentMount(prefix: 'ipynb', source: notebookSideStoreSource, policy: ContentPolicy(allowedExtensions: {'.png', '.jpg', '.gif', '.svg'}, applyCspToSvg: true, ...))` or a raw route if dynamic lookup is needed |
-| Localized UI script | `/reader/ui.js` | `ConfigScript(path: 'ui.js', globals: ...)` at `/config/ui.js` (frontend uses that URL) |
-| Note/site/page/search JSON | `/api/note`, `/api/site`, `/api/page`, `/api/search` | existing `jsonRoutes` (app keeps parsing/search logic) |
-| Remote image proxy with offline cache | `/img?url=...` | raw route `routes: {'img': handler}` -> `/routes/img?url=...` |
+| Bundled web frontend | `/app/*` | `ContentMount(prefix: 'app', source: frontendSource)` |
+| Local media/files with extension allowlist | `/media/*` | `ContentMount(prefix: 'media', source: DirectoryContentSource(mediaRoot), policy: ContentPolicy(allowedExtensions: mediaExtensions, rejectHiddenPaths: true))` |
+| Standalone HTML/SVG preview with script toggle | `/preview/*` | `ContentMount(prefix: 'preview', ..., policy: ContentPolicy(allowedExtensions: previewExtensions, rejectHiddenPaths: true, applyCspToSvg: true, resolveContentSecurityPolicy: (request, path, contentType) => ContentSecurityPolicy.standalonePreview(allowScripts: request.query('scripts') == '1')))` |
+| Derived sidecar assets (e.g. extracted images) | `/attachments/*` | `ContentMount(prefix: 'attachments', source: sidecarSource, policy: ContentPolicy(allowedExtensions: {'.png', '.jpg', '.gif', '.svg'}, applyCspToSvg: true))` or a raw route for dynamic lookup |
+| Localized startup config | `/config/ui.js` | `ConfigScript(path: 'ui.js', globals: ...)` (loaded as a same-origin script) |
+| Document/site/page/search JSON | `/api/note`, `/api/site`, `/api/page`, `/api/search` | `jsonRoutes` (app keeps domain logic) |
+| Remote image/proxy endpoint | `/routes/proxy?url=...` | raw route `routes: {'proxy': handler}`; prefix subpaths are also supported (`/routes/proxy/<tail...>`) |
 
-A thin adapter can now build the server like this:
+A thin adapter can build the server like this:
 
 ```dart
 final server = await OfflineContentServer.start(
@@ -442,10 +457,10 @@ final server = await OfflineContentServer.start(
     ConfigScript(path: 'ui.js', globals: {'LANG': lang, 'UI': ui}),
   ],
   mounts: [
-    ContentMount(prefix: 'reader', source: rootBundleSource),
+    ContentMount(prefix: 'app', source: frontendSource),
     ContentMount(
-      prefix: 'repo',
-      source: DirectoryContentSource(repoRoot),
+      prefix: 'media',
+      source: DirectoryContentSource(mediaRoot),
       policy: const ContentPolicy(
         allowedExtensions: mediaExtensions,
         rejectHiddenPaths: true,
@@ -453,7 +468,7 @@ final server = await OfflineContentServer.start(
     ),
     ContentMount(
       prefix: 'preview',
-      source: DirectoryContentSource(repoRoot),
+      source: DirectoryContentSource(mediaRoot),
       policy: ContentPolicy(
         allowedExtensions: previewExtensions,
         rejectHiddenPaths: true,
@@ -464,26 +479,26 @@ final server = await OfflineContentServer.start(
         ),
       ),
     ),
-    ContentMount(prefix: 'ipynb', source: notebookSideStoreSource),
+    ContentMount(prefix: 'attachments', source: sidecarSource),
   ],
   jsonRoutes: {
     'note': (request) => /* app-specific document lookup */,
-    'site': (request) => /* app-specific book metadata */,
-    'page': (request) => /* app-specific chapter lookup */,
+    'site': (request) => /* app-specific metadata */,
+    'page': (request) => /* app-specific page lookup */,
     'search': (request) => /* app-specific full-text search */,
   },
   routes: {
-    'img': (request) async {
-      final bytes = await fetchRemoteImageBytes(
+    'proxy': (request) async {
+      final bytes = await fetchRemoteBytes(
         request.query('url') ?? '',
         force: request.query('refresh') == '1',
       );
       if (bytes == null) {
-        throw const OfflineHttpException(502, 'Image Unavailable');
+        throw const OfflineHttpException(502, 'Upstream Unavailable');
       }
       return OfflineResponse.bytes(
         bytes,
-        contentType: sniffImageContentType(bytes),
+        contentType: sniffContentType(bytes),
         cacheControl: 'no-store',
       );
     },
@@ -491,18 +506,16 @@ final server = await OfflineContentServer.start(
 );
 ```
 
-With this mapping PullRead can delete its own routing switch, asset/repo/
-preview serving methods, symlink boundary check, range parser, plain/JSON
-response helpers and header/CSP plumbing. Its `LocalReaderServer` can shrink to
-a small domain adapter that owns: rootBundle `ContentSource`, notebook side
-store, front-matter/notebook conversion, book site/search handlers, and URL
-construction (`server.documentUri(mount: 'reader', ...)`,
-`server.mountBaseUrl('repo')`, `server.routeUri('img', ...)`).
+With this mapping the app can delete its own routing switch, static/preview
+serving methods, symlink boundary checks, range parsing, plain/JSON response
+helpers and header/CSP plumbing. The remaining adapter owns only domain data and
+URL construction (`server.documentUri(mount: 'app', ...)`,
+`server.mountBaseUrl('media')`, `server.routeUri('proxy', ...)`).
 
-Known limits before migration: raw routes are exact named routes (no wildcard
-patterns; use a `ContentSource` mount for tree-shaped dynamic data), and
-Flutter `rootBundle` access still needs a small app-side `ContentSource`
-wrapper because the Dart package stays Flutter-free.
+Known limits: raw routes match a registered name and its subpaths (the handler
+receives `routeName` and `routeTail`); use a `ContentSource` mount for large
+tree-shaped static data. Flutter `rootBundle` access still needs a small
+app-side `ContentSource` wrapper because the Dart package stays Flutter-free.
 
 ## Bridge protocol
 

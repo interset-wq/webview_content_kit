@@ -36,7 +36,9 @@ class _RangeResult {
 ///   (the `source` argument is an implicit mount at `assets`);
 /// - `config/<path>`: same-origin JavaScript files from [ConfigScript];
 /// - `api/<name>`: JSON routes registered in `jsonRoutes`;
-/// - `routes/<name>`: raw/binary/streaming routes registered in `routes`.
+/// - `routes/<name>` and `routes/<name>/<path...>`: raw/binary/streaming
+///   routes registered in `routes` (prefix subpaths are passed as
+///   [OfflineRequest.routeTail]).
 ///
 /// Every request must carry the random path token. The server only binds the
 /// IPv4 loopback address and only accepts `GET` and `HEAD`.
@@ -265,8 +267,18 @@ class OfflineContentServer {
   Uri apiUri(String name, {Map<String, String>? queryParameters}) =>
       uriFor('api/$name', queryParameters: queryParameters);
 
-  Uri routeUri(String name, {Map<String, String>? queryParameters}) =>
-      uriFor('routes/$name', queryParameters: queryParameters);
+  Uri routeUri(
+    String name, {
+    String? path,
+    Map<String, String>? queryParameters,
+  }) {
+    final tail = path?.replaceAll(RegExp(r'^/+|/+$'), '') ?? '';
+    final base = 'routes/$name';
+    return uriFor(
+      tail.isEmpty ? base : '$base/$tail',
+      queryParameters: queryParameters,
+    );
+  }
 
   Uri documentUri({
     String mount = 'assets',
@@ -558,6 +570,43 @@ class OfflineContentServer {
     );
   }
 
+  ({String name, OfflineRouteHandler handler, String tail})? _findRawRoute(
+    List<String> parts,
+  ) {
+    final exactName = parts.join('/');
+    final exact = _routes[exactName];
+    if (exact != null) {
+      return (name: exactName, handler: exact, tail: '');
+    }
+
+    String? bestName;
+    OfflineRouteHandler? bestHandler;
+    var bestLength = -1;
+    for (final entry in _routes.entries) {
+      final nameParts = entry.key.split('/');
+      if (nameParts.length >= parts.length) continue;
+      var matches = true;
+      for (var i = 0; i < nameParts.length; i++) {
+        if (parts[i] != nameParts[i]) {
+          matches = false;
+          break;
+        }
+      }
+      if (!matches) continue;
+      if (nameParts.length > bestLength) {
+        bestName = entry.key;
+        bestHandler = entry.value;
+        bestLength = nameParts.length;
+      }
+    }
+    if (bestName == null || bestHandler == null) return null;
+    return (
+      name: bestName,
+      handler: bestHandler,
+      tail: parts.sublist(bestLength).join('/'),
+    );
+  }
+
   Future<void> _serveRawRoute(
     HttpRequest request,
     String method,
@@ -567,15 +616,18 @@ class OfflineContentServer {
       await _plain(request, 404, 'Not Found');
       return;
     }
-    final handler = _routes[parts.join('/')];
-    if (handler == null) {
+    final match = _findRawRoute(parts);
+    if (match == null) {
       await _plain(request, 404, 'Not Found');
       return;
     }
+    final handler = match.handler;
     final context = OfflineRequest(
       method: method,
       uri: request.uri,
       headers: request.headers,
+      routeName: match.name,
+      routeTail: match.tail,
     );
     final OfflineResponse response;
     try {

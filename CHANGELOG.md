@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-26)
 
 ### Added
 
+- Prefix raw routes: a registered raw route name now also matches subpaths
+  (`/routes/<name>/<path...>`). Handlers receive the matched `routeName` and
+  `routeTail` on `OfflineRequest`, and `routeUri` accepts an optional `path`
+  argument for building subpath URLs.
 - Optional request cancellation negotiated through the `"cancel"` capability.
   Both the Dart and JavaScript endpoints advertise it automatically and send a
   `cancel` message only when the remote peer advertised support, preserving v1

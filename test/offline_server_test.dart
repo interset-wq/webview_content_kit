@@ -230,7 +230,7 @@ void main() {
       final api = await _request(
         server.apiUri(
           'note',
-          queryParameters: {'q': 'pullread'},
+          queryParameters: {'q': 'hello'},
         ),
         headers: {'X-Test': 'yes'},
       );
@@ -239,7 +239,7 @@ void main() {
       expect(api.header('cache-control'), 'no-store');
       expect(api.header('x-content-type-options'), 'nosniff');
       expect(jsonDecode(api.text), {
-        'q': 'pullread',
+        'q': 'hello',
         'method': 'GET',
         'header': 'yes',
       });

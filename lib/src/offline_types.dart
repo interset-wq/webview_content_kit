@@ -9,6 +9,8 @@ class OfflineRequest {
     required this.method,
     required this.uri,
     required this.headers,
+    this.routeName,
+    this.routeTail = '',
   });
 
   /// HTTP method (`GET` or `HEAD`).
@@ -19,6 +21,15 @@ class OfflineRequest {
 
   /// Request headers.
   final HttpHeaders headers;
+
+  /// Matched raw route name for requests handled under `/routes/`.
+  ///
+  /// `null` for non-route requests (mounts, config scripts, JSON routes).
+  final String? routeName;
+
+  /// Remaining normalized relative path after [routeName] for a matched raw
+  /// route, or an empty string when the route was matched exactly.
+  final String routeTail;
 
   Map<String, String> get queryParameters => uri.queryParameters;
 

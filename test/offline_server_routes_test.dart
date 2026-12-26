@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
@@ -356,6 +357,84 @@ void main() {
       expect(noRange.header('accept-ranges'), isNull);
       expect(noRange.header('etag'), isNull);
       expect(noRange.body, hasLength(10));
+    });
+
+    test('matches raw route prefixes and exposes route tail', () async {
+      final server = await OfflineContentServer.start(
+        routes: {
+          'img': (request) => OfflineResponse.json({
+                'name': request.routeName,
+                'tail': request.routeTail,
+                'url': request.query('url'),
+              }),
+          'nested/info': (request) => OfflineResponse.json({
+                'name': request.routeName,
+                'tail': request.routeTail,
+              }),
+        },
+      );
+      addTearDown(server.close);
+
+      final exact = await httpRequest(
+        server.routeUri(
+          'img',
+          queryParameters: {'url': 'https://example.com/a.png'},
+        ),
+      );
+      expect(exact.status, 200);
+      expect(jsonDecode(exact.text), {
+        'name': 'img',
+        'tail': '',
+        'url': 'https://example.com/a.png',
+      });
+
+      final subpath = await httpRequest(
+        server.routeUri(
+          'img',
+          path: 'thumb/120',
+          queryParameters: {'url': 'https://example.com/a.png'},
+        ),
+      );
+      expect(subpath.status, 200);
+      expect(jsonDecode(subpath.text), {
+        'name': 'img',
+        'tail': 'thumb/120',
+        'url': 'https://example.com/a.png',
+      });
+
+      final nestedExact = await httpRequest(server.routeUri('nested/info'));
+      expect(nestedExact.status, 200);
+      expect(jsonDecode(nestedExact.text), {
+        'name': 'nested/info',
+        'tail': '',
+      });
+
+      final nestedTail = await httpRequest(
+        server.routeUri('nested/info', path: 'v2/latest'),
+      );
+      expect(nestedTail.status, 200);
+      expect(jsonDecode(nestedTail.text), {
+        'name': 'nested/info',
+        'tail': 'v2/latest',
+      });
+
+      expect((await httpRequest(server.routeUri('missing'))).status, 404);
+      expect(
+        (await httpRequest(server.routeUri('missing', path: 'x'))).status,
+        404,
+      );
+
+      for (final bad in [
+        '${server.origin}/routes/img/%2e%2e/secret',
+        '${server.origin}/routes/img/%2e',
+        '${server.origin}/routes/img/a%2Fb',
+      ]) {
+        expect(
+          (await httpRequest(Uri.parse(bad))).status,
+          404,
+          reason: bad,
+        );
+      }
     });
 
     test('validates raw route names at startup', () async {
