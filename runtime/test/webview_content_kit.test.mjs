@@ -46,7 +46,7 @@ async function handshake(runtime, sent, hostCapabilities = ['host-cap']) {
 }
 
 test('exports protocol metadata', () => {
-  assert.equal(Kit.VERSION, '0.4.0');
+  assert.equal(Kit.VERSION, '0.4.1');
   assert.equal(Kit.PROTOCOL_VERSION, 1);
   assert.equal(Kit.PROTOCOL_MIN, 1);
   assert.equal(Kit.PROTOCOL_MAX, 1);
@@ -817,4 +817,23 @@ test('attach auto-starts in a microtask and supports WKWebView handlers', async 
     () => Kit.attach({ target: {}, channelName: 'Missing' }),
     /unavailable/
   );
+});
+
+
+test('attach defaults to globalThis and cleans up receive hook', () => {
+  const sent = [];
+  globalThis.__attachTestChannel = { postMessage: (raw) => sent.push(raw) };
+  try {
+    const kit = Kit.attach({
+      channelName: '__attachTestChannel',
+      receiveName: '__attachTestReceive',
+    });
+    assert.equal(typeof globalThis.__attachTestReceive, 'function');
+    kit.dispose();
+    assert.equal(globalThis.__attachTestReceive, undefined);
+    assert.ok(Array.isArray(sent));
+  } finally {
+    delete globalThis.__attachTestChannel;
+    delete globalThis.__attachTestReceive;
+  }
 });

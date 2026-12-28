@@ -1,5 +1,5 @@
 /*!
- * WebView Content Kit runtime 0.4.0
+ * WebView Content Kit runtime 0.4.1
  * Offline, testable JSON bridge runtime for embedded WebViews.
  * MIT License
  */
@@ -12,7 +12,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  var VERSION = '0.4.0';
+  var VERSION = '0.4.1';
   var PROTOCOL_MIN = 1;
   var PROTOCOL_MAX = 1;
   var PROTOCOL_VERSION = PROTOCOL_MAX;
@@ -889,7 +889,13 @@
 
   function attach(options) {
     options = options || {};
-    var target = options.target || root;
+    var target =
+      options.target ||
+      (typeof globalThis !== 'undefined'
+        ? globalThis
+        : typeof window !== 'undefined'
+          ? window
+          : null);
     var channelName = options.channelName || DEFAULT_CHANNEL;
     var receiveName = options.receiveName || DEFAULT_RECEIVE;
     var channel = resolveChannel(target, channelName);

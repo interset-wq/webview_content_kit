@@ -8,7 +8,7 @@ const int kMinBridgeProtocolVersion = 1;
 const int kMaxBridgeProtocolVersion = 1;
 
 /// Package version reported during the handshake.
-const String kWebViewContentKitVersion = '0.1.0';
+const String kWebViewContentKitVersion = '0.4.1';
 
 /// Capability advertised during the handshake when an endpoint supports
 /// cancelling in-flight requests with a `cancel` message.

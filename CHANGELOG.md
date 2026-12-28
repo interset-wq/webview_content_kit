@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 (2026-12-28)
+
+### Fixed
+
+- Browser runtime `attach()` now defaults `target` to `globalThis`/`window`
+  instead of referencing an undefined `root` binding in the factory closure.
+  The browser example and callers omitting `target` work again.
+
 ## 0.4.0 (2026-12-28)
 
 ### Added
