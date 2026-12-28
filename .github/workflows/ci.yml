@@ -39,3 +39,10 @@ jobs:
 
       - name: JavaScript runtime tests
         run: node --test runtime/test/*.test.mjs
+
+      - name: Example (published package only)
+        working-directory: example
+        run: |
+          dart pub get
+          dart analyze --fatal-infos
+          dart test

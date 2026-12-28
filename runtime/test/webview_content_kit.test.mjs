@@ -46,7 +46,7 @@ async function handshake(runtime, sent, hostCapabilities = ['host-cap']) {
 }
 
 test('exports protocol metadata', () => {
-  assert.equal(Kit.VERSION, '0.1.0');
+  assert.equal(Kit.VERSION, '0.4.0');
   assert.equal(Kit.PROTOCOL_VERSION, 1);
   assert.equal(Kit.PROTOCOL_MIN, 1);
   assert.equal(Kit.PROTOCOL_MAX, 1);

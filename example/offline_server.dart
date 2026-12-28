@@ -11,6 +11,15 @@ Future<void> main(List<String> args) async {
         source: DirectoryContentSource(root),
         policy: const ContentPolicy(rejectHiddenPaths: true),
       ),
+      ContentMount(
+        prefix: 'runtime',
+        source: MemoryContentSource({
+          'webview-content-kit.js': ContentAsset.text(
+            webViewContentKitRuntime,
+            contentType: 'text/javascript; charset=utf-8',
+          ),
+        }),
+      ),
     ],
     configs: [
       ConfigScript(

@@ -1,5 +1,5 @@
 /*!
- * WebView Content Kit runtime 0.1.0
+ * WebView Content Kit runtime 0.4.0
  * Offline, testable JSON bridge runtime for embedded WebViews.
  * MIT License
  */
@@ -12,7 +12,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  var VERSION = '0.1.0';
+  var VERSION = '0.4.0';
   var PROTOCOL_MIN = 1;
   var PROTOCOL_MAX = 1;
   var PROTOCOL_VERSION = PROTOCOL_MAX;

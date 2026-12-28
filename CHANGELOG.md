@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 (2026-12-28)
+
+### Added
+
+- `webViewContentKitRuntime` exported from the Dart library: the exact browser
+  runtime script is embedded so Flutter/WebView hosts can serve it from their
+  loopback server without manually copying an asset. `tool/generate_runtime.dart`
+  regenerates it and `test/runtime_script_test.dart` checks parity.
+- Standalone `example/` now consumes only the published `^0.4.0` package and
+  tests mounted assets, runtime/config serving, JSON/raw routes and the bridge
+  handshake, including a Node run of the exported runtime in CI.
+
+### Fixed
+
+- Browser runtime reports the package version `0.4.0` in its banner and
+  `VERSION` export (was stale `0.1.0`).
+
 ## 0.3.0 (2026-12-26)
 
 ### Added

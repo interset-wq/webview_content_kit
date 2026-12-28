@@ -10,7 +10,8 @@
 /// - [DirectoryContentSource] and [MemoryContentSource] for static assets.
 ///
 /// The matching browser/Node runtime lives in `runtime/webview-content-kit.js`
-/// and implements the same protocol.
+/// (also exposed as [webViewContentKitRuntime]) and implements the same
+/// protocol.
 library;
 
 export 'src/bridge.dart';
@@ -24,4 +25,5 @@ export 'src/offline_server.dart';
 export 'src/offline_types.dart';
 export 'src/path_utils.dart' show isValidPathSegment, splitContentPath;
 export 'src/protocol.dart';
+export 'src/runtime_script.dart' show webViewContentKitRuntime;
 export 'src/transport.dart';

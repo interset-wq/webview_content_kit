@@ -73,7 +73,7 @@ Or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  webview_content_kit: ^0.3.0
+  webview_content_kit: ^0.4.0
 ```
 
 Alternative (Git):
@@ -83,12 +83,16 @@ dependencies:
   webview_content_kit:
     git:
       url: https://github.com/interset-wq/webview_content_kit.git
-      ref: v0.3.0
+      ref: v0.4.0
 ```
 
-Copy `runtime/webview-content-kit.js` into your app's bundled WebView assets
-(for example `assets/app/runtime/webview-content-kit.js`). A Flutter adapter
-package that bundles the asset automatically is on the roadmap.
+The Dart library exports the browser runtime as `webViewContentKitRuntime`
+(and keeps the same file at `runtime/webview-content-kit.js`), so a host can
+either serve that string from its loopback server/mount or copy the file into
+its WebView assets. The inline `runtime_script_test.dart` keeps the exported
+string byte-identical to the source file. A Flutter adapter package that wraps
+the server and runtime automatically is on the roadmap; the standalone
+`example/` package proves both the published Dart API and Node runtime.
 
 ### 1. Serve offline content
 
@@ -129,7 +133,7 @@ serves config as a same-origin script:
 
 ```html
 <script src="../config/ui.js"></script>
-<script src="runtime/webview-content-kit.js"></script>
+<script src="../runtime/webview-content-kit.js"></script>
 <script src="app.js"></script>
 ```
 

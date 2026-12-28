@@ -1,0 +1,13 @@
+name: webview_content_kit_example
+description: Standalone consumer of the published webview_content_kit package.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.4.0
+
+dependencies:
+  webview_content_kit: ^0.4.0
+
+dev_dependencies:
+  test: ^1.31.0
