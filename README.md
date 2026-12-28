@@ -15,7 +15,7 @@ reimplement by hand:
    that implements the same protocol, works under a strict CSP and can be
    tested in Node without a device or WebView.
 
-> Status: **0.3.0 experimental**. The API was shaped by real offline
+> Status: **0.4.1 experimental**. The API was shaped by real offline
 > WebView integration needs and will evolve before 1.0. The protocol version is
 > negotiated independently so incompatible changes can be rolled out safely.
 
@@ -73,7 +73,7 @@ Or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  webview_content_kit: ^0.4.0
+  webview_content_kit: ^0.4.1
 ```
 
 Alternative (Git):
@@ -83,7 +83,7 @@ dependencies:
   webview_content_kit:
     git:
       url: https://github.com/interset-wq/webview_content_kit.git
-      ref: v0.4.0
+      ref: v0.4.1
 ```
 
 The Dart library exports the browser runtime as `webViewContentKitRuntime`
