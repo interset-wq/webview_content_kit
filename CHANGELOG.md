@@ -11,6 +11,9 @@
 - Standalone `example/` now consumes only the published `^0.4.0` package and
   tests mounted assets, runtime/config serving, JSON/raw routes and the bridge
   handshake, including a Node run of the exported runtime in CI.
+- Optional `rejectInvalidRanges: true` on `OfflineContentServer.start` for
+  hosts that require malformed, unknown-unit and multi-range `Range` headers
+  to return `416` instead of being ignored (default behavior unchanged).
 
 ### Fixed
 

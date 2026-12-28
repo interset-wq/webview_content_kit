@@ -53,6 +53,7 @@ class OfflineContentServer {
     this._contentSecurityPolicy,
     this._cacheControl,
     this._extraMimeTypes,
+    this._rejectInvalidRanges,
   );
 
   final HttpServer _server;
@@ -64,6 +65,7 @@ class OfflineContentServer {
   final ContentSecurityPolicy? _contentSecurityPolicy;
   final String _cacheControl;
   final Map<String, String> _extraMimeTypes;
+  final bool _rejectInvalidRanges;
 
   static const _reservedMountPrefixes = {'config', 'api', 'routes'};
   static const _reservedResponseHeaders = {
@@ -93,6 +95,7 @@ class OfflineContentServer {
     Map<String, String> extraMimeTypes = const {},
     Iterable<ContentMount> mounts = const [],
     Map<String, OfflineRouteHandler> routes = const {},
+    bool rejectInvalidRanges = false,
   }) async {
     final resolvedToken = token ?? _randomToken();
     if (!RegExp(r'^[A-Za-z0-9_-]{8,}$').hasMatch(resolvedToken)) {
@@ -202,6 +205,7 @@ class OfflineContentServer {
       contentSecurityPolicy,
       cacheControl,
       Map.unmodifiable(mimeMap),
+      rejectInvalidRanges,
     );
     server.listen(
       instance._handle,
@@ -773,7 +777,19 @@ class OfflineContentServer {
         final parsedRange = _parseRange(rangeHeader, total);
         switch (parsedRange.kind) {
           case _RangeKind.ignore:
-            break;
+            if (!_rejectInvalidRanges) break;
+            response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+            response.headers.set('Content-Range', 'bytes */$total');
+            response.headers.contentType = ContentType(
+              'text',
+              'plain',
+              charset: 'utf-8',
+            );
+            final message = utf8.encode('Range Not Satisfiable');
+            response.contentLength = message.length;
+            if (method != 'HEAD') response.add(message);
+            await response.close();
+            return;
           case _RangeKind.unsatisfiable:
             response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
             response.headers.set('Content-Range', 'bytes */$total');

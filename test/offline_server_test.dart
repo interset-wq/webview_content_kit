@@ -333,6 +333,31 @@ void main() {
       expect(multiple.body, hasLength(10));
     });
 
+    test('can reject malformed and multi-range headers with 416', () async {
+      final server = await OfflineContentServer.start(
+        source: MemoryContentSource({
+          'a.bin': ContentAsset(List<int>.generate(4, (i) => i)),
+        }),
+        rejectInvalidRanges: true,
+      );
+      try {
+        final uri = server.assetUri('a.bin');
+        for (final header in [
+          'bytes=4-5',
+          'bytes=0-1,2-3',
+          'bytes=abc',
+          'items=0-1',
+        ]) {
+          final response = await _request(uri, headers: {'Range': header});
+          expect(response.status, 416, reason: header);
+          expect(response.header('content-range'), 'bytes */4', reason: header);
+          expect(response.text, 'Range Not Satisfiable', reason: header);
+        }
+      } finally {
+        await server.close();
+      }
+    });
+
     test('streams StreamingContentSource assets lazily with ranges', () async {
       final source = _StreamOnlySource({
         'video.bin': ContentAsset(
