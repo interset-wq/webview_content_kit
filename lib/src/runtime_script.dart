@@ -3,7 +3,7 @@
 // runtime/webview-content-kit.js.
 
 const String webViewContentKitRuntime = r'''/*!
- * WebView Content Kit runtime 0.4.1
+ * WebView Content Kit runtime 1.0.0
  * Offline, testable JSON bridge runtime for embedded WebViews.
  * MIT License
  */
@@ -16,7 +16,7 @@ const String webViewContentKitRuntime = r'''/*!
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  var VERSION = '0.4.1';
+  var VERSION = '1.0.0';
   var PROTOCOL_MIN = 1;
   var PROTOCOL_MAX = 1;
   var PROTOCOL_VERSION = PROTOCOL_MAX;

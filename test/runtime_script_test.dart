@@ -7,7 +7,7 @@ void main() {
   test('exported runtime script matches runtime/webview-content-kit.js', () {
     final source = File('runtime/webview-content-kit.js').readAsStringSync();
     expect(webViewContentKitRuntime, source);
-    expect(webViewContentKitRuntime, contains("VERSION = '0.4.1'"));
+    expect(webViewContentKitRuntime, contains("VERSION = '1.0.0'"));
     expect(
       webViewContentKitRuntime,
       isNot(contains('https://cdn')),

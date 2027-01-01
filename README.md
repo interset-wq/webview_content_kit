@@ -15,9 +15,9 @@ reimplement by hand:
    that implements the same protocol, works under a strict CSP and can be
    tested in Node without a device or WebView.
 
-> Status: **0.4.1 experimental**. The API was shaped by real offline
-> WebView integration needs and will evolve before 1.0. The protocol version is
-> negotiated independently so incompatible changes can be rolled out safely.
+> Status: **1.0.0 stable**. The public Dart API, browser runtime surface and
+> v1 bridge protocol contract follow Semantic Versioning. The protocol version
+> is negotiated independently so incompatible changes can be rolled out safely.
 
 ## Why
 
@@ -73,7 +73,7 @@ Or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  webview_content_kit: ^0.4.1
+  webview_content_kit: ^1.0.0
 ```
 
 Alternative (Git):
@@ -83,7 +83,7 @@ dependencies:
   webview_content_kit:
     git:
       url: https://github.com/interset-wq/webview_content_kit.git
-      ref: v0.4.1
+      ref: v1.0.0
 ```
 
 The Dart library exports the browser runtime as `webViewContentKitRuntime`
@@ -536,6 +536,14 @@ handshake, error codes and compatibility rules. In short:
   call rejects it with `cancelled` and sends a `cancel` message only when the
   peer advertised support; remote handlers receive an `AbortSignal` /
   `BridgeAbortSignal` to stop async work.
+
+## Versioning
+
+Releases follow [Semantic Versioning](https://semver.org/). Starting with
+1.0.0, the public Dart API, the browser runtime entry points and the v1 bridge
+protocol contract are stable: breaking changes require a new major version.
+Additive options and new capabilities are minor releases. The bridge protocol
+version is negotiated independently from the package version.
 
 ## Roadmap
 
