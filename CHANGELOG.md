@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0 (2027-01-01)
+
+### Changed
+
+- Promoted the package to 1.0.0 with no breaking changes since 0.4.1. The public
+  Dart API, the browser runtime surface and the v1 bridge protocol contract are
+  now covered by Semantic Versioning; protocol negotiation remains independent
+  so incompatible peers can still be rolled out safely.
+- README documents the stability status and versioning policy.
+
 ## 0.4.1 (2026-12-28)
 
 ### Fixed

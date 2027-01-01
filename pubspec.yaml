@@ -3,7 +3,7 @@ description: >-
   Offline, testable web content runtime for embedded WebViews: a versioned
   JSON bridge, a mounted loopback content server and a small browser/Node
   runtime.
-version: 0.4.1
+version: 1.0.0
 repository: https://github.com/interset-wq/webview_content_kit
 issue_tracker: https://github.com/interset-wq/webview_content_kit/issues
 topics:
